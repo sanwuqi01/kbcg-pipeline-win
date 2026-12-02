@@ -9,7 +9,8 @@
 ① 段首词轴外残声：whisper 漏转的「呃/嗯」贴在人声块头，p1 段头取块起点，
    残声原样带进成片（全片扫出 74 处候选）。whisper 词轴里根本没有这个音，
    谁也内收不到它。强制对齐后首词 ws=真实起音（实测「然」16.84 vs whisper 16.60，
-   多裹的正是漏转的「呃」16.63-16.84），p1 改「段头=max(块起,首词ws)」自然排除。
+   多裹的正是漏转的「呃」16.63-16.84）。p1 有 VAD 交集时优先以首个有效词的
+   字级起音定位段头，并在帧网格上预留头柄。
 ② fix 补字挂邻词时间：keep.json 补的字（如漏转的「呢」）在 whisper 词轴上没有时间，
    p1 整并到首词后时间还是邻词的——字幕音画错位。对齐器把补字后的文本重新贴回
    音频，补字拿到真实时间（实测「呢」17.48-17.88）。
@@ -37,7 +38,8 @@
 · 逐窗：对齐输出字符拼接（去空白）必须逐字等于窗文本
 · 逐窗：窗内词新旧 ws 偏移中位 ≤0.5s（防整窗错位——错位是系统性的，中位必炸）
 · 全片：词时间单调不减；每词 we≥ws（空字词 we==ws 容忍）
-炸了先缩窗（240→120s）自动重试一轮，仍炸则非零退出交人处理，不许硬写。
+逐窗对齐内的断言先缩窗（240→120s）重试一轮。随后 VAD 钳制后的任务端点偏移
+超过 0.65s 或全片合理性断言失败，直接中止，不写回词轴。
 """
 import sys, os, json, re, shutil, wave, hashlib
 import numpy as np
@@ -361,6 +363,78 @@ for i in range(len(words)):
         new_we[i] = new_ws[i]
 print(f'      VAD 主块钳制: 头 {n_ch} / 尾 {n_ct}（对齐器裹进词区间的块外静音已裁）')
 
+def describe_vad_position(ws):
+    """描述输入端点与原始 VAD 块的位置，仅供端点断言排障。"""
+    previous_end = None
+    for start, end in VB:
+        if start <= ws <= end:
+            return f'落在 VAD 块 [{start:.3f}, {end:.3f}] 内'
+        if ws < start:
+            gap = (f'落在 {previous_end:.3f}–{start:.3f} 静音区内'
+                   if previous_end is not None else '落在首个 VAD 块前的静音区')
+            return f'{gap}（距下一 VAD 块起点 +{start - ws:.3f}s）'
+        previous_end = end
+    if previous_end is None:
+        return '无 VAD 语音块可比较'
+    return f'落在末个 VAD 块后的静音区（距末块终点 {previous_end:.3f} 已过 {ws - previous_end:.3f}s）'
+
+
+def boundary_drop_spans(i0, i1):
+    """取得紧贴任务两侧的完整 drop 区间，不用摘要文本参与匹配。"""
+    spans = []
+    for side, boundary, step in (('前', i0 - 1, -1), ('后', i1 + 1, 1)):
+        if boundary not in drop_indices:
+            continue
+        edge = boundary
+        while edge + step in drop_indices:
+            edge += step
+        a, b = sorted((boundary, edge))
+        spans.append((side, a, b))
+    return spans
+
+
+def describe_boundary_drops(spans):
+    """列出任务边界外已删区间的原始时码及文本摘要。"""
+    rows = []
+    for side, a, b in spans:
+        label = ''.join(words[j]['t'] for j in range(a, b + 1))
+        summary = label if len(label) <= 20 else label[:20] + '…'
+        rows.append(f'{side}词[{a}-{b}]「{summary}」[{words[a]["ws"]:.3f}, {words[b]["we"]:.3f}]')
+    return '、'.join(rows) if rows else '无紧贴任务边界的 drop'
+
+
+def describe_near_repeats(i, spans):
+    """列出邻近同词及边界 drop 内连续词的同文证据，供人工复听。"""
+    target = ''.join(_KEEP_CH.findall(words[i]['t']))
+    matches = set()
+    if target:
+        for j in range(max(0, i - 12), min(len(words), i + 13)):
+            if j != i and ''.join(_KEEP_CH.findall(words[j]['t'])) == target:
+                matches.add((j, j))
+        for _, first, last in spans:
+            tokens = [''.join(_KEEP_CH.findall(words[j]['t'])) for j in range(first, last + 1)]
+            for start, token in enumerate(tokens):
+                if not token or not target.startswith(token):
+                    continue
+                pos = 0
+                for end in range(start, len(tokens)):
+                    if not target.startswith(tokens[end], pos):
+                        break
+                    pos += len(tokens[end])
+                    if pos == len(target):
+                        matches.add((first + start, first + end))
+                        break
+    # 已删的同词优先，避免被三个更近的保留词挤出诊断摘要。
+    ranked = sorted(matches, key=lambda m: (m[0] not in drop_indices, min(abs(j - i) for j in m), m))
+    rows = []
+    for a, b in ranked[:3]:
+        indices = str(a) if a == b else f'{a}-{b}'
+        label = ''.join(words[j]['t'] for j in range(a, b + 1))
+        kind = 'drop' if a in drop_indices else '保留'
+        rows.append(f'词[{indices}]「{label}」[{words[a]["ws"]:.3f}, {words[b]["we"]:.3f}]({kind})')
+    return '、'.join(rows) or '邻近 12 词及边界 drop 区间无同词'
+
+
 # 钳制是对齐后的第二次时间变换；不能只在钳制前查端点。
 # 逐岛再验一次，防止少数首尾词被大幅内收却被全片中位数掩盖。
 for job_index, (window_index, lo, hi, i0, i1) in enumerate(alignment_jobs):
@@ -368,11 +442,33 @@ for job_index, (window_index, lo, hi, i0, i1) in enumerate(alignment_jobs):
     last_active = next(i for i in range(i1, i0 - 1, -1) if cons_txt[i])
     head_move = abs(new_ws[first_active] - words[first_active]['ws'])
     tail_move = abs(new_we[last_active] - words[last_active]['we'])
-    if head_move > POST_VAD_ENDPOINT_MOVE_MAX or tail_move > POST_VAD_ENDPOINT_MOVE_MAX:
+    failed = []
+    if head_move > POST_VAD_ENDPOINT_MOVE_MAX:
+        failed.append(first_active)
+    if tail_move > POST_VAD_ENDPOINT_MOVE_MAX and last_active not in failed:
+        failed.append(last_active)
+    if failed:
+        boundary_spans = boundary_drop_spans(i0, i1)
+        details = []
+        for i in failed:
+            w = words[i]
+            # 保留附近的 drop 标记，方便定位被删的迟疑音或另一遍复述。
+            context = ''.join(
+                f'〔删:{words[j]["t"]}〕' if j in drop_indices else words[j]['t']
+                for j in range(max(0, i - 3), min(len(words), i + 4))
+            )
+            details.append(
+                f'词[{i}]「{w["t"]}」whisper ws {w["ws"]:.3f} {describe_vad_position(w["ws"])}，'
+                f'we {w["we"]:.3f}，钳制后 [{new_ws[i]:.3f}, {new_we[i]:.3f}]，邻词「{context}」'
+                f'；旧 we {describe_vad_position(w["we"])}，'
+                f'旧/新词长 {w["we"] - w["ws"]:.3f}/{new_we[i] - new_ws[i]:.3f}s'
+                f'（{len(cons_txt[i])} 字），任务边界外已删 {describe_boundary_drops(boundary_spans)}，'
+                f'近重复词 {describe_near_repeats(i, boundary_spans)}'
+            )
         raise AssertionError(
-            f'任务{job_index}/原窗{window_index} VAD 钳制后端点偏移过大：'
+            f'任务{job_index}/原窗{window_index} [{lo:.3f}, {hi:.3f}] VAD 钳制后端点偏移过大：'
             f'首词 {head_move:.2f}s / 尾词 {tail_move:.2f}s'
-            f'（VAD 钳制后阈值 {POST_VAD_ENDPOINT_MOVE_MAX:.2f}s）'
+            f'（VAD 钳制后阈值 {POST_VAD_ENDPOINT_MOVE_MAX:.2f}s）' + ' '.join('；'.join(details).splitlines())
         )
 
 # 字级时间同步钳制到最终词边界。p3 会直接消费它，不再整段线性猜时间。

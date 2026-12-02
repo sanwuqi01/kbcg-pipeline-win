@@ -30,6 +30,7 @@ Qwen 对 CJK 天然逐字 tokenize；调用方显式加空格后各语种字符�
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -104,6 +105,70 @@ def _field(item, name):
     return getattr(item, name)
 
 
+def _select_device(torch, requested: str | None) -> tuple[str, bool, str]:
+    """在加载权重前验证当前 PyTorch 构建确实能执行 GPU kernel。"""
+    if requested is not None:
+        if not requested.startswith("cuda"):
+            return requested, False, ""
+        if not re.fullmatch(r"cuda(?::\d+)?", requested):
+            raise ValueError(f"无效的 CUDA 设备：{requested}")
+    index = int(requested.split(":", 1)[1]) if requested and ":" in requested else None
+
+    name, capability = "unknown", "unknown"
+
+    def device_info() -> str:
+        return f"device={' '.join(name.split())} · capability={capability}"
+
+    def fallback(reason: str) -> tuple[str, bool, str]:
+        # CUDA 异常文本可能换行；每次回退只输出一行，便于运行日志检索。
+        print(f"⚠ CUDA 回退 CPU：{device_info()} · reason={' '.join(reason.split())}")
+        return "cpu", True, device_info()
+
+    stage = "CUDA 环境检查"
+    try:
+        available = torch.cuda.is_available()
+    except (RuntimeError, OSError) as exc:
+        return fallback(f"CUDA 可用性检测失败：{type(exc).__name__}: {exc}")
+    if not available:
+        return fallback("CUDA 不可用")
+    try:
+        if index is None:
+            index = torch.cuda.current_device()
+        name = torch.cuda.get_device_name(index)
+        major, minor = torch.cuda.get_device_capability(index)
+        capability = f"sm_{major}{minor}"
+        build_archs = torch.cuda.get_arch_list()
+        archs = [int(match.group(1)) for arch in build_archs
+                 if (match := re.fullmatch(r"sm_(\d+)", arch))]
+        ptx_archs = [int(match.group(1)) for arch in build_archs
+                     if (match := re.fullmatch(r"compute_(\d+)", arch))]
+        if archs and major > max(archs) // 10 and not any(
+            ptx <= major * 10 + minor for ptx in ptx_archs
+        ):
+            return fallback(f"PyTorch 构建最高支持 sm_{max(archs)}，无可用 PTX")
+        device = f"cuda:{index}"
+        stage = "CUDA kernel 冒烟"
+        probe = torch.ones(1, device=device) * 2
+        torch.cuda.synchronize(index)
+        del probe
+        return device, False, device_info()
+    except (RuntimeError, OSError) as exc:
+        return fallback(f"{stage}失败：{type(exc).__name__}: {exc}")
+
+
+def _cuda_kernel_incompatible(exc: Exception) -> bool:
+    """只识别 CUDA 架构/kernel 不兼容，避免掩盖 OOM 或模型自身错误。"""
+    if not isinstance(exc, (RuntimeError, OSError)) and type(exc).__name__ != "AcceleratorError":
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in (
+        "no kernel image", "invalid device function", "cudaerrorinvaliddevicefunction",
+        "unsupported gpu architecture", "unsupported cuda architecture",
+        "cublas_status_arch_mismatch", "kernel image is invalid",
+        "not compiled for this gpu", "not compiled with cuda enabled",
+    ))
+
+
 class Qwen3ForcedAligner:
     """官方 PyTorch Qwen3-ForcedAligner 的 mlx 同签名封装。
 
@@ -121,16 +186,38 @@ class Qwen3ForcedAligner:
         self._dtype = dtype
         self._processor = None
         self._model = None
+        self._source = None
+
+    def _fallback_to_cpu(self, torch, reason: str, stage: str) -> None:
+        """丢弃 CUDA 模型，以 CPU float32 从原始权重重新构造。"""
+        print(f"⚠ CUDA 回退 CPU：stage={stage} · {self._cuda_info} · reason={' '.join(reason.split())}")
+        self._model = None
+        self._device = "cpu"
+        self._dtype = torch.float32
+        self._load_model()
+
+    def _load_model(self) -> None:
+        """每次从原始权重创建模型；失败后不保留半加载实例。"""
+        from transformers import AutoModelForTokenClassification
+
+        model = AutoModelForTokenClassification.from_pretrained(
+            self._source, dtype=self._dtype
+        )
+        model = model.to(self._device)
+        model.eval()
+        self._model = model
 
     # ---- 惰性加载 ----
     def _ensure_loaded(self):
         if self._model is not None:
             return
         import torch
-        from transformers import AutoModelForTokenClassification, AutoProcessor
+        from transformers import AutoProcessor
 
-        if self._device is None:
-            self._device = "cuda" if torch.cuda.is_available() else "cpu"
+        self._device, cuda_fallback, self._cuda_info = _select_device(torch, self._device)
+        if cuda_fallback:
+            # CUDA 请求回退后，不能继续沿用 CUDA 的半精度配置。
+            self._dtype = torch.float32
         if self._dtype is None:
             # CPU 上 float32 数值最忠实且最快；CUDA 上按**算力**选半精度：
             #   bfloat16 需 Ampere（SM 8.0）及以上才有原生支持。
@@ -139,7 +226,9 @@ class Qwen3ForcedAligner:
             if self._device == "cpu":
                 self._dtype = torch.float32
             else:
-                major, _minor = torch.cuda.get_device_capability(0)
+                major, _minor = torch.cuda.get_device_capability(
+                    int(self._device.split(":", 1)[1]) if self._device.startswith("cuda:") else 0
+                )
                 self._dtype = torch.bfloat16 if major >= 8 else torch.float16
 
         # 离线优先：本地有完整快照就不再向 Hub 发任何请求。
@@ -155,11 +244,19 @@ class Qwen3ForcedAligner:
         else:
             print(f"对齐器权重（本地快照，不联网）: {source}")
 
+        self._source = source
         self._processor = AutoProcessor.from_pretrained(source)
-        self._model = AutoModelForTokenClassification.from_pretrained(
-            source, dtype=self._dtype
-        ).to(self._device)
-        self._model.eval()
+        try:
+            self._load_model()
+        except Exception as exc:
+            if not self._device.startswith("cuda") or not _cuda_kernel_incompatible(exc):
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            reason = None
+        if reason is not None:
+            # 离开异常处理块，释放 traceback 持有的半加载模型后再读权重。
+            self._fallback_to_cpu(torch, reason, "模型加载")
 
         sr = getattr(
             getattr(self._processor, "feature_extractor", None), "sampling_rate", None
@@ -182,27 +279,38 @@ class Qwen3ForcedAligner:
 
         if isinstance(audio, np.ndarray):
             audio = np.ascontiguousarray(audio.astype(np.float32))
-        inputs, word_lists = self._processor.prepare_forced_aligner_inputs(
-            audio=audio, transcript=text, language=language
-        )
-        inputs = inputs.to(self._device, self._dtype)
-        with torch.inference_mode():
-            outputs = self._model(**inputs)
-        decoded = self._processor.decode_forced_alignment(
-            logits=outputs.logits,
-            input_ids=inputs["input_ids"],
-            word_lists=word_lists,
-            timestamp_token_id=self._model.config.timestamp_token_id,
-        )
-        rows = decoded[0] if isinstance(decoded, (list, tuple)) else decoded
-        return [
-            AlignedUnit(
-                text=str(_field(row, "text")),
-                start_time=float(_field(row, "start_time")),
-                end_time=float(_field(row, "end_time")),
+
+        def run_alignment():
+            inputs, word_lists = self._processor.prepare_forced_aligner_inputs(
+                audio=audio, transcript=text, language=language
             )
-            for row in rows
-        ]
+            inputs = inputs.to(self._device, self._dtype)
+            with torch.inference_mode():
+                outputs = self._model(**inputs)
+            decoded = self._processor.decode_forced_alignment(
+                logits=outputs.logits,
+                input_ids=inputs["input_ids"],
+                word_lists=word_lists,
+                timestamp_token_id=self._model.config.timestamp_token_id,
+            )
+            rows = decoded[0] if isinstance(decoded, (list, tuple)) else decoded
+            return [
+                AlignedUnit(
+                    text=str(_field(row, "text")),
+                    start_time=float(_field(row, "start_time")),
+                    end_time=float(_field(row, "end_time")),
+                )
+                for row in rows
+            ]
+
+        try:
+            return run_alignment()
+        except Exception as exc:
+            if not self._device.startswith("cuda") or not _cuda_kernel_incompatible(exc):
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+        self._fallback_to_cpu(torch, reason, "对齐")
+        return run_alignment()
 
 
 if __name__ == "__main__":
