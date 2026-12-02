@@ -31,7 +31,14 @@ from expression_review_contract import (
     pause_compress_boundaries,
     validate_review as validate_expression_review,
 )
-from caption_boundary_contract import CaptionBoundaryError, validate_atomic_boundaries
+from caption_boundary_contract import (
+    CaptionBoundaryError,
+    max_chars_for_aspect,
+    load_workspace_terms,
+    resolve_bridge_exemptions,
+    validate_atomic_boundaries,
+    validate_card_sequence,
+)
 
 
 # @4 把口语微成分/词轴外残声逐项裁决纳入冻结合同；
@@ -1584,22 +1591,24 @@ def _validate_edit_structure_and_rough(
     }
 
 
-def _card_rows(value: Any, key: str) -> tuple[list[Any], dict[str, Any] | None]:
+def _card_rows(value: Any, key: str) -> Any:
     if isinstance(value, list):
-        return value, None
+        return value
     if not isinstance(value, dict):
         raise ContractError(f"cards.{key} 必须是分卡数组或带 cards 的对象")
     extra = set(value) - {"cards", "bridge_to_next"}
     if extra:
         raise ContractError(f"cards.{key} 含未知字段: {', '.join(sorted(extra))}")
-    rows = value.get("cards")
-    bridge = value.get("bridge_to_next")
-    if bridge is not None and not isinstance(bridge, dict):
-        raise ContractError(f"cards.{key}.bridge_to_next 必须是对象")
-    return rows, bridge
+    return value.get("cards")
 
 
-def validate_cards(data: Any, rough_contract: dict[str, Any]) -> int:
+def validate_cards(
+    data: Any,
+    rough_contract: dict[str, Any],
+    *,
+    extra_terms: tuple[str, ...] = (),
+    max_chars: float | None = None,
+) -> int:
     if not isinstance(data, dict):
         raise ContractError("cards.json 必须是以段键为 key 的对象")
     expected = {row["key"]: row for row in rough_contract["segments"]}
@@ -1614,10 +1623,10 @@ def validate_cards(data: Any, rough_contract: dict[str, Any]) -> int:
         if extra:
             parts.append("多段 " + ", ".join(extra[:8]))
         raise ContractError("cards.json key 与 rough_segments 不一致: " + "；".join(parts))
-    normalized: dict[str, dict[str, Any]] = {}
+    texts_by_key: dict[str, list[str]] = {}
     card_count = 0
     for key, row in expected.items():
-        cards, bridge = _card_rows(data[key], key)
+        cards = _card_rows(data[key], key)
         if not isinstance(cards, list) or not cards:
             raise ContractError(f"cards.{key} 必须是非空分卡数组")
         aligned: list[str] = []
@@ -1644,11 +1653,7 @@ def validate_cards(data: Any, rough_contract: dict[str, Any]) -> int:
             if keyword and keyword not in text:
                 raise ContractError(f"cards.{key}[{pos}].keyword 不在 text 中")
             aligned.append(text)
-        normalized[key] = {
-            "cards": cards,
-            "texts": aligned,
-            "bridge": bridge,
-        }
+        texts_by_key[key] = aligned
         card_count += len(cards)
         actual = _norm_text("".join(aligned))
         wanted = _norm_text(row["text"])
@@ -1658,37 +1663,33 @@ def validate_cards(data: Any, rough_contract: dict[str, Any]) -> int:
             )
         try:
             validate_atomic_boundaries(
-                row["text"], row.get("word_texts") or [], aligned,
+                row["text"],
+                row.get("word_texts") or [],
+                aligned,
                 label=f"cards.{key}",
+                extra_terms=extra_terms,
             )
         except CaptionBoundaryError as exc:
             raise ContractError(str(exc)) from exc
     rough_keys = [row["key"] for row in rough_contract["segments"]]
-    for index, key in enumerate(rough_keys):
-        bridge = normalized[key]["bridge"]
-        if bridge is None:
-            continue
-        if index == len(rough_keys) - 1:
-            raise ContractError(f"cards.{key} 是末段，不得声明 bridge_to_next")
-        if set(bridge) != {"left_text", "right_text", "reason"}:
-            raise ContractError(
-                f"cards.{key}.bridge_to_next 必须且只能包含 "
-                "left_text/right_text/reason"
+    try:
+        bridged_by_key, _ = resolve_bridge_exemptions(
+            rough_keys,
+            texts_by_key,
+            data,
+            max_chars=max_chars,
+        )
+    except CaptionBoundaryError as exc:
+        raise ContractError(str(exc)) from exc
+    for key in rough_keys:
+        try:
+            validate_card_sequence(
+                texts_by_key[key],
+                bridged_indices=bridged_by_key[key],
+                label=f"cards.{key}",
             )
-        if any(not isinstance(bridge[field], str) or not bridge[field].strip()
-               for field in ("left_text", "right_text", "reason")):
-            raise ContractError(f"cards.{key}.bridge_to_next 三个字段都不得为空")
-        next_key = rough_keys[index + 1]
-        left = normalized[key]["texts"][-1]
-        right = normalized[next_key]["texts"][0]
-        if _norm_text(bridge["left_text"]) != _norm_text(left):
-            raise ContractError(
-                f"cards.{key}.bridge_to_next.left_text 必须等于本段末卡「{left}」"
-            )
-        if _norm_text(bridge["right_text"]) != _norm_text(right):
-            raise ContractError(
-                f"cards.{key}.bridge_to_next.right_text 必须等于下一段 {next_key} 首卡「{right}」"
-            )
+        except CaptionBoundaryError as exc:
+            raise ContractError(str(exc)) from exc
     return card_count
 
 
@@ -1964,7 +1965,17 @@ def validate_workspace(work: Path) -> dict[str, Any]:
     work = work.resolve()
     summary = validate_rough_workspace(work)
     cards = _read_json(work / "cards.json")
-    card_count = validate_cards(cards, summary["_rough_contract"])
+    track = _read_json(work / "word_track.json")
+    aspect = track.get("aspect", "landscape")
+    max_chars = max_chars_for_aspect(aspect)
+    try:
+        extra_terms = load_workspace_terms(work)
+    except CaptionBoundaryError as exc:
+        raise ContractError(str(exc)) from exc
+    card_count = validate_cards(
+        cards, summary["_rough_contract"], extra_terms=extra_terms,
+        max_chars=max_chars,
+    )
     return {
         **{key: value for key, value in summary.items() if not key.startswith("_")},
         "card_count": card_count,

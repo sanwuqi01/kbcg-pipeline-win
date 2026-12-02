@@ -13,6 +13,8 @@ import sys
 import uuid
 from pathlib import Path
 
+from caption_boundary_contract import STANDALONE_SINGLE_CHAR_CARDS
+
 from media_contract import (
     analysis_to_native, assert_config_matches, probe, rate, round_fraction,
 )
@@ -25,6 +27,17 @@ from jianying_contract import (
 )
 
 IMAGE_PLAN_SCHEMA = "kbcg-xgz/jianying_image_plan@1"
+
+
+def reject_unmerged_single_char_bridges(captions: dict) -> None:
+    """剪映目前逐卡出字幕，桥接单字端点会独立上屏。"""
+    for bridge in captions.get("bridges") or []:
+        for field in ("left_text", "right_text"):
+            text = bridge.get(field, "")
+            if len(text.strip()) == 1 and text.strip() not in STANDALONE_SINGLE_CHAR_CARDS:
+                raise SystemExit(
+                    "⛔ 剪映当前不合并 bridge_to_next，请改写 cards.json 或消除单字桥接端点"
+                )
 
 
 def load_image_plan(work: Path, segments_tl: list, rough: list) -> list[dict]:
@@ -342,6 +355,7 @@ def main() -> int:
     cfg["_work"] = str(work)
     rough = json.loads((work / "rough_segments.json").read_text(encoding="utf-8"))
     captions = json.loads((work / "captions_plan.json").read_text(encoding="utf-8"))
+    reject_unmerged_single_char_bridges(captions)
     verify_human_lock(work, captions)
     if not rough:
         raise SystemExit("⛔ rough_segments.json 为空")

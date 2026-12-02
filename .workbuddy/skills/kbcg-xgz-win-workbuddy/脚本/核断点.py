@@ -2,55 +2,48 @@
 # -*- coding: utf-8 -*-
 """
 核断点（字幕卡边界质量自检 · 写 cards.json 后、p3 投影前的辅助工具）
-用法：核断点.py <工作目录> [--json]
+用法：核断点.py <工作目录> [--terms 词1,词2] [--json] [--strict]
 
 ═══ 为什么必须有这个 ═══
 实测血泪（2026-09-29 医生口播）：机械按词贪心打包出的卡，字宽合规、
-不拆声学词、不拆英文 token——契约全绿——但把「白带」切成了
+不拆声学词、不拆英文 token——旧契约全绿——但把「白带」切成了
 「…是好白 | 带呢」、「厘米」切成「…10个厘 | 米像…」。
 
-根因：ASR 词轴按**字**切分（"白""带"是两个独立词），现有
-caption_boundary_contract 的不可拆单元只认「多字声学词」和「英文
-token」，医疗术语由单字拼成，恰好落在它的盲区。
-
-医疗口播里术语被切在卡界，观众读到的第一眼是半个术语——比普通口播
-伤得多（「白 | 带」会被读成「白」+「带」，理解成本和信任成本都上升）。
-
-═══ 本脚本的边界（沿核专名.py 模式，不越权）═══
-1. **只列候选，不判对错，不自动改 cards.json**。
-2. 不进 finalize 阻塞链路（除非 --strict 由调用方显式要求非零退出码）。
-3. 术语表只是**发现容易漏审的候选**；每个边界最终由 Agent/人按语义决定。
-
-═══ 检测的三类问题 ═══
-① 术语切界：卡边界落在术语词表（医疗词 + 可配置词）的内部
-② 虚词悬尾：单卡以「的了是呢啊」等单字虚词收尾且下卡还有实词——
-   意群没切干净，读感断在半句
-③ 单字孤卡：整卡只有一个字（桥接卡除外，bridge 对象有 left_text/right_text）
-
-═══ 与 caption_boundary_contract 的关系 ═══
-contract 是**硬法**（错误即拒绝），管声学词/英文 token；
-本脚本是**体检**（警告），管术语/意群这些需要词典与语感的东西。
-2026-09-29 起术语词表也进 contract 作硬护栏（本脚本仍保留：
-contract 只拦「词表内术语」，这里还多查虚词悬尾与孤卡）。
+═══ 与 caption_boundary_contract 的分工 ═══
+1. 硬法（p3 与 decision_contract 直接拒绝）：
+   - 多字声学词、英文/数字专名、序数与「数值+单位」跨度
+   - 高置信医疗/领域与固定复合词（HARD_PROTECTED_TERMS + custom_terms.json）
+   - 多卡段非桥接单字孤卡、句首悬空助词（「的/了/呢/吗/吧…」起首）
+2. 体检提示（本脚本额外扫描，只列候选不自动改 cards.json）：
+   - 易受上下文影响的扩展二字词（如「激素」「试管」「保护」「检查」在跨词边界时）
+   - 结构助词悬尾：单卡以「的/是」收尾且下卡续接实词（长定语链有时合理，需人工/Agent 按意群复核）
 """
+from __future__ import annotations
+
 import argparse
 import json
-import sys
 from pathlib import Path
 
-# ── 医疗口播高频术语（单字拼成、ASR 不会给成多字词的）────────────────────
-DEFAULT_TERMS = [
-    # 本片实测出现过
-    "白带", "排卵", "备孕", "卵泡", "雌激素", "孕激素", "拉丝", "经前期",
-    "鸡蛋清", "乳白色", "霉菌", "浑浊", "粘稠", "试孕", "激素", "生殖科",
-    "同房", "阴道", "子宫", "宫颈", "炎症", "月经", "怀孕", "胎儿",
-    "医生", "妇科", "儿科", "试管", "婴儿", "羊水", "剖腹产",
-    # 常见度量与数值读法
-    "厘米", "毫米", "公斤", "毫升",
-]
+from caption_boundary_contract import (
+    CaptionBoundaryError,
+    HARD_PROTECTED_TERMS,
+    max_chars_for_aspect,
+    STANDALONE_SINGLE_CHAR_CARDS,
+    protected_term_spans,
+    load_workspace_terms,
+    resolve_bridge_exemptions,
+    validate_atomic_boundaries,
+    validate_card_sequence,
+)
 
-# 句末语气词（了/呢/啊…）天然标记句界，收在卡尾是**正确**断点，不查；
-# 只查「的/是」——结构助词悬尾才是意群没收干净、下卡还续着实词的信号。
+# 除 contract 硬词表外，供人工/Agent 复核的软提示词（可能有跨词边界偶合，故只提示）
+SOFT_REVIEW_TERMS = (
+    "激素", "试管", "婴儿", "检查", "标准", "正常", "异常", "问题", "原因", "结果", "建议",
+)
+DEFAULT_TERMS = list(dict.fromkeys([*HARD_PROTECTED_TERMS, *SOFT_REVIEW_TERMS]))
+
+# 句末语气词（了/呢/啊…）天然标记句界，收在卡尾是正确断点，不查；
+# 只查「的/是」——结构助词悬尾提示复核是否把定语/系表硬拆成两半。
 FILLER_TAIL = set("的是")
 
 
@@ -62,17 +55,14 @@ def load_cards(work: Path) -> dict:
     return json.loads(cards_path.read_text(encoding="utf-8"))
 
 
-def load_segment_texts(work: Path) -> dict[str, str]:
+def load_rough_rows(work: Path) -> list[dict]:
     rough_path = work / "rough_segments.json"
-    rows = json.loads(rough_path.read_text(encoding="utf-8"))
-    texts = {}
-    for row in rows:
-        key = (row.get("_rough_structure") or {}).get("playback_key") or f"{row.get('line')}.{row.get('part')}"
-        texts[key] = row["text"]
-    return texts
+    if not rough_path.is_file():
+        return []
+    return json.loads(rough_path.read_text(encoding="utf-8"))
 
 
-def term_spans(text: str, terms: list[str]) -> list[tuple[int, int, str]]:
+def term_spans(text: str, terms: tuple[str, ...]) -> list[tuple[int, int, str]]:
     spans = []
     for term in terms:
         start = 0
@@ -85,100 +75,191 @@ def term_spans(text: str, terms: list[str]) -> list[tuple[int, int, str]]:
     return spans
 
 
+def _card_texts(entry) -> list[str]:
+    rows = entry.get("cards", []) if isinstance(entry, dict) else entry
+    return [c[0] for c in rows if isinstance(c, list) and c] if isinstance(rows, list) else []
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("work", type=Path)
-    ap.add_argument("--terms", default=",".join(DEFAULT_TERMS),
-                    help="追加术语（逗号分隔），与内置表合并")
+    ap.add_argument(
+        "--terms",
+        default="",
+        help="追加术语（逗号分隔），与内置词表及 custom_terms.json 去重合并",
+    )
     ap.add_argument("--json", action="store_true", help="机器可读输出")
-    ap.add_argument("--strict", action="store_true",
-                    help="发现任何候选即退出码 2（默认 0，仅提示）")
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="发现任何硬错误或候选即退出码 2（默认发现硬错误返回 2，仅软候选返回 0）",
+    )
     args = ap.parse_args()
     work = args.work.expanduser().resolve()
 
     cards = load_cards(work)
-    seg_texts = load_segment_texts(work)
-    terms = list(DEFAULT_TERMS) + [t.strip() for t in args.terms.split(",") if t.strip()]
+    track_path = work / "word_track.json"
+    track = json.loads(track_path.read_text(encoding="utf-8")) if track_path.is_file() else {}
+    aspect = track.get("aspect", "landscape")
+    max_chars = max_chars_for_aspect(aspect)
+    rough_rows = load_rough_rows(work)
+    seg_by_key: dict[str, dict] = {}
+    ordered_keys: list[str] = []
+    for row in rough_rows:
+        key = (row.get("_rough_structure") or {}).get("playback_key") or f"{row.get('line')}.{row.get('part')}"
+        seg_by_key[key] = row
+        ordered_keys.append(key)
+    if not ordered_keys:
+        ordered_keys = list(cards.keys())
 
-    problems = {"term_split": [], "filler_tail": [], "orphan_card": []}
+    ws_terms = load_workspace_terms(work)
+    cli_terms = [t.strip() for t in args.terms.split(",") if len(t.strip()) > 1]
+    terms = list(dict.fromkeys([*DEFAULT_TERMS, *ws_terms, *cli_terms]))
+    extra_hard_terms = list(dict.fromkeys([*ws_terms, *cli_terms]))
 
-    for key, entries in cards.items():
-        seg_text = seg_texts.get(key, "".join(
-            e[0] if isinstance(e, list) else (e.get("cards") or [[e.get("left_text", "")]])[0][0]
-            for e in entries if isinstance(e, (list, dict))
-        ))
-        # 展开简写与 bridge 两种形态，取卡文本序列
-        card_texts = []
-        for e in entries:
-            if isinstance(e, list):
-                card_texts.append(e[0])
-            elif isinstance(e, dict):  # bridge 对象
-                card_texts.extend([c[0] for c in e.get("cards", [])])
-                # bridge 的 left_text/right_text 是跨段合成显示，不算本段切界
+    parsed: dict[str, list[str]] = {
+        key: _card_texts(cards[key]) for key in ordered_keys if key in cards
+    }
+    keys_in_order = [k for k in ordered_keys if k in parsed]
+
+    problems: dict[str, list[dict]] = {
+        "hard_contract": [],
+        "term_split": [],
+        "filler_tail": [],
+        "particle_head": [],
+        "orphan_card": [],
+    }
+    try:
+        bridged_by_key, _ = resolve_bridge_exemptions(
+            ordered_keys, parsed, cards, max_chars=max_chars,
+        )
+    except CaptionBoundaryError as exc:
+        problems["hard_contract"].append({"key": "bridge_to_next", "error": str(exc)})
+        bridged_by_key = {key: set() for key in keys_in_order}
+
+    for key in keys_in_order:
+        card_texts = parsed[key]
         joined = "".join(card_texts)
+        bridged = bridged_by_key[key]
+        row = seg_by_key.get(key)
+        word_texts = [w["w"] for w in (row.get("words") or [])] if row else list(joined)
+        seg_text = row.get("text", joined) if row else joined
 
-        # ① 术语切界
+        # 0) 先跑与 p3 完全一致的硬合同检查
+        for check in (
+            lambda: validate_atomic_boundaries(
+                seg_text, word_texts, card_texts, label=key, extra_terms=extra_hard_terms
+            ),
+            lambda: validate_card_sequence(
+                card_texts, bridged_indices=bridged, label=key
+            ),
+        ):
+            try:
+                check()
+            except CaptionBoundaryError as exc:
+                problems["hard_contract"].append({"key": key, "error": str(exc)})
+
+        # ① 术语切界（含软复核词，去重）
         cursor = 0
         boundaries = []
         for t in card_texts[:-1]:
             cursor += len(t)
             boundaries.append(cursor)
+        seen_splits: set[tuple[int, str]] = set()
+        spans = protected_term_spans(joined, extra_hard_terms) + term_spans(joined, SOFT_REVIEW_TERMS)
         for b in boundaries:
-            for s, e, term in term_spans(joined, terms):
-                if s < b < e:
+            for s, e, term in spans:
+                if s < b < e and (b, term) not in seen_splits:
+                    seen_splits.add((b, term))
                     left = joined[max(0, b - 6):b]
                     right = joined[b:b + 6]
                     problems["term_split"].append({
-                        "key": key, "boundary": b, "term": term,
-                        "context": f"「{left}|{right}」"})
+                        "key": key,
+                        "boundary": b,
+                        "term": term,
+                        "context": f"「{left}|{right}」",
+                    })
 
-        # ② 虚词悬尾：末字是虚词且该卡长 >1（一个字本身就是一张卡的见③）
+        # ② 虚词悬尾：末字是「的/是」，下卡还续着实词
         for i, t in enumerate(card_texts):
             if len(t) > 1 and t[-1] in FILLER_TAIL:
                 nxt = card_texts[i + 1] if i + 1 < len(card_texts) else ""
                 if nxt and nxt[0] not in FILLER_TAIL:
                     problems["filler_tail"].append({
-                        "key": key, "card": t, "next": nxt[:6]})
+                        "key": key, "card": t, "next": nxt[:6],
+                    })
 
-        # ③ 单字孤卡（首卡/末卡同样算；两张连续孤卡也各算）
+        # 「着」有动态助词和实词两种用法，仅作语义复核提示。
         for i, t in enumerate(card_texts):
-            if len(t) == 1:
-                prev = card_texts[i - 1] if i > 0 else ""
-                problems["orphan_card"].append({
-                    "key": key, "card": t, "prev_tail": prev[-4:] if prev else "",
-                    "position": i, "total": len(card_texts)})
+            stripped = t.strip()
+            if i > 0 and stripped.startswith("着"):
+                problems["particle_head"].append({"key": key, "position": i, "card": t})
+
+        # ③ 单字孤卡（桥接端点豁免）
+        if (len(card_texts) == 1 and len(card_texts[0].strip()) == 1
+                and card_texts[0].strip() not in STANDALONE_SINGLE_CHAR_CARDS
+                and 0 not in bridged and row is not None):
+            problems["orphan_card"].append({
+                "key": key, "card": card_texts[0], "prev_tail": "",
+                "position": 0, "total": 1,
+                "hint": "该粗剪段独占非独立拍点单字卡；请退回粗剪或检查桥接",
+            })
+        if len(card_texts) > 1:
+            for i, t in enumerate(card_texts):
+                if i in bridged:
+                    continue
+                if len(t.strip()) == 1:
+                    prev = card_texts[i - 1] if i > 0 else ""
+                    problems["orphan_card"].append({
+                        "key": key,
+                        "card": t,
+                        "prev_tail": prev[-4:] if prev else "",
+                        "position": i,
+                        "total": len(card_texts),
+                    })
 
     n = sum(len(v) for v in problems.values())
+    total_cards = sum(len(v) for v in parsed.values())
     if args.json:
-        print(json.dumps({"problems": problems, "count": n},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({"problems": problems, "count": n}, ensure_ascii=False, indent=1))
     else:
         print("=" * 78)
-        print(f"核断点：{work.name}   卡数 {sum(len(v) for v in cards.values())}"
-              f"   术语表 {len(terms)} 词")
-        print("  ⚠ 只列候选，不判对错；意群断点最终由人/Agent 按语义定")
+        print(f"核断点：{work.name}   卡数 {total_cards}   术语表 {len(terms)} 词")
+        print("  ⛔ hard_contract 为 p3 必拒硬错误；其余为语义复核候选")
         print("=" * 78)
-        for group, title in (("term_split", "① 术语切界（最伤医疗口播）"),
-                             ("filler_tail", "② 虚词悬尾（意群没收干净）"),
-                             ("orphan_card", "③ 单字孤卡（读感破碎）")):
+        for group, title in (
+            ("hard_contract", "⓪ 硬合同违规（p3 / decision_contract 必拒）"),
+            ("term_split", "① 术语切界（最伤医疗口播）"),
+            ("filler_tail", "② 虚词悬尾（意群复核提示）"),
+            ("particle_head", "② 助词「着」起首（语义复核提示）"),
+            ("orphan_card", "③ 单字孤卡（读感破碎）"),
+        ):
             print(f"\n【{title}】{len(problems[group])} 处")
-            if group == "term_split":
+            if group == "hard_contract":
+                for p in problems[group]:
+                    print(f"  ⛔ {p['error']}")
+            elif group == "term_split":
                 for p in problems[group]:
                     print(f"  ⚠ {p['key']} {p['context']}  ←「{p['term']}」被切在卡界")
             elif group == "filler_tail":
                 for p in problems[group]:
                     print(f"  ⚠ {p['key']} 「{p['card']}」收在虚词，下一卡「{p['next']}…」")
+            elif group == "particle_head":
+                for p in problems[group]:
+                    print(f"  ⚠ {p['key']} 第{p['position'] + 1}卡「{p['card']}」以「着」起首，请复核句法")
             else:
                 for p in problems[group]:
-                    print(f"  ⚠ {p['key']} 第{p['position'] + 1}/{p['total']}卡 单字「{p['card']}」"
-                          f"（上卡尾「…{p['prev_tail']}」）")
+                    detail = p.get("hint") or f"（上卡尾「…{p['prev_tail']}」）"
+                    print(f"  ⚠ {p['key']} 第{p['position'] + 1}/{p['total']}卡 单字「{p['card']}」 {detail}")
         if n == 0:
-            print("\n  （干净：无术语切界、无虚词悬尾、无单字孤卡）")
+            print("\n  （干净：无硬合同违规、无术语切界、无虚词悬尾、无单字孤卡）")
         else:
-            print(f"\n共 {n} 处候选——逐条按意群重切；别为清零把卡硬拉长超 10 字宽")
+            print(f"\n共 {n} 处——请回 cards.json 按完整词语与意群重切；别为清零把卡硬拉长超单行上限")
 
-    if args.strict and n:
+    if problems["hard_contract"] or (args.strict and n):
         return 2
     return 0
 

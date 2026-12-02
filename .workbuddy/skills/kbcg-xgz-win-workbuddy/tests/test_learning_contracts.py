@@ -27,7 +27,12 @@ from expression_review_contract import (  # noqa: E402
 import decision_contract  # noqa: E402
 from caption_boundary_contract import (  # noqa: E402
     CaptionBoundaryError,
+    clen,
+    max_chars_for_aspect,
+    load_workspace_terms,
+    resolve_bridge_exemptions,
     validate_atomic_boundaries,
+    validate_card_sequence,
 )
 from jianying_contract import (  # noqa: E402
     caption_profile as jianying_caption_profile,
@@ -436,6 +441,380 @@ class CaptionBoundaryTests(unittest.TestCase):
         verifier = (SCRIPTS / "p4f_验收.py").read_text(encoding="utf-8")
         self.assertIn("first_f = tl['tl_in_f']", p3)
         self.assertIn("max_first_gap = 0", verifier)
+
+    def test_char_level_medical_and_compound_terms_cannot_be_split(self):
+        with self.assertRaises(CaptionBoundaryError):
+            validate_atomic_boundaries(
+                "那是好白带呢",
+                list("那是好白带呢"),
+                ["那是好白", "带呢"],
+            )
+        with self.assertRaises(CaptionBoundaryError):
+            validate_atomic_boundaries(
+                "生育力保护加码",
+                list("生育力保护加码"),
+                ["生育力保", "护加码"],
+            )
+        validate_atomic_boundaries(
+            "生育力保护加码",
+            list("生育力保护加码"),
+            ["生育力", "保护加码"],
+        )
+        # 交集型歧义保护：跨词偶合的「医生」「保护」不得误判合法句法切点
+        validate_atomic_boundaries(
+            "看中医生殖调理",
+            list("看中医生殖调理"),
+            ["看中医", "生殖调理"],
+        )
+        validate_atomic_boundaries(
+            "走医保护理通道",
+            list("走医保护理通道"),
+            ["走医保", "护理通道"],
+        )
+
+    def test_quantity_and_unit_spans_cannot_be_split(self):
+        for text, bad_cards in (
+            ("大概10个厘米长", ["大概10个厘", "米长"]),
+            ("大概10个厘米长", ["大概10", "个厘米长"]),
+            ("备孕3个月了", ["备孕3个", "月了"]),
+            ("禁欲2-4天最准", ["禁欲2-4", "天最准"]),
+            ("今天讲第一步", ["今天讲第", "一步"]),
+        ):
+            with self.assertRaises(CaptionBoundaryError, msg=f"{text}: {bad_cards}"):
+                validate_atomic_boundaries(text, list(text), bad_cards)
+
+    def test_card_sequence_blocks_orphans_and_dangling_particles(self):
+        for bad_cards in (
+            ["很多人用上AI", "了"],
+            ["它是好白", "带"],
+            ["但是唯一能让我记住", "的话可能符合几点"],
+            ["不见得每一个小区", "的保安都会记住"],
+            ["今天全部做完", "了之后再看"],
+            ["你觉得这样可以", "吗或者换一种"],
+        ):
+            with self.assertRaises(CaptionBoundaryError, msg=str(bad_cards)):
+                validate_card_sequence(bad_cards)
+
+        # 独立语气/拍点单字、多音实词起首允许通过；桥接只豁免孤字。
+        validate_card_sequence(["怎么把它拆开来", "好", "你拆开完之后"])
+        validate_card_sequence(["上周干了啥", "啪", "一堆"])
+        validate_card_sequence(["这件事", "的确需要重视"])
+        validate_card_sequence(["大家先", "了解清楚流程"])
+        validate_card_sequence(["胚胎", "着床非常顺利"])
+        with self.assertRaises(CaptionBoundaryError):
+            validate_card_sequence(["教你做IP", "的"], bridged_indices={1})
+        validate_card_sequence(["的", "账号怎么起"], bridged_indices={0})
+        with self.assertRaises(CaptionBoundaryError):
+            validate_card_sequence(["教你做IP", "的账号怎么起"], bridged_indices={1})
+        with self.assertRaises(CaptionBoundaryError):
+            validate_card_sequence(["这就是", "是"])
+        for head in ("着凉了", "着火了"):
+            validate_card_sequence(["当心", head])
+        with self.assertRaisesRegex(CaptionBoundaryError, "助词「了」"):
+            validate_card_sequence(["今天做完", "了之后"], bridged_indices={1})
+
+    def test_bridge_contract_checks_all_endpoints(self):
+        keys = ["a", "b", "c"]
+        texts = {"a": ["前", "末"], "b": ["首"], "c": ["后"]}
+        bridge = {"left_text": "末", "right_text": "首", "reason": "跨段续句"}
+        bridged, specs = resolve_bridge_exemptions(keys, texts, {"a": {"bridge_to_next": bridge}})
+        self.assertEqual(bridged, {"a": {1}, "b": {0}, "c": set()})
+        self.assertEqual(specs[0]["right_key"], "b")
+        for bad in (
+            {"a": None},
+            {"a": {"left_text": "末"}},
+            {"a": {**bridge, "reason": ""}},
+            {"a": {**bridge, "left_text": " 末"}},
+            {"a": {**bridge, "right_text": "别"}},
+            {"c": bridge},
+            {"a": bridge, "b": {"left_text": "首", "right_text": "后", "reason": "续句"}},
+        ):
+            with self.assertRaises(CaptionBoundaryError, msg=str(bad)):
+                resolve_bridge_exemptions(keys, texts, {k: {"bridge_to_next": v} for k, v in bad.items()})
+        with self.assertRaises(CaptionBoundaryError):
+            resolve_bridge_exemptions(keys, texts, {"a": {"bridge_to_next": bridge}}, max_chars=1)
+
+    def test_caption_width_by_aspect(self):
+        self.assertEqual(max_chars_for_aspect("portrait"), 10.0)
+        self.assertEqual(max_chars_for_aspect("landscape"), 13.0)
+        self.assertEqual(clen("中文AB"), 3.0)
+
+    def test_jianying_rejects_unmerged_single_char_bridge(self):
+        module = load_module("jianying_draft_bridge", SCRIPTS / "p4j_出剪映草稿.py")
+        bridge = {"left_text": "的", "right_text": "今天"}
+        with self.assertRaisesRegex(SystemExit, "剪映当前不合并 bridge_to_next"):
+            module.reject_unmerged_single_char_bridges({"bridges": [{"left_text": "今天", "right_text": "的"}]})
+        module.reject_unmerged_single_char_bridges({"bridges": [{**bridge, "left_text": "好"}]})
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "config.json").write_text("{}", encoding="utf-8")
+            (work / "rough_segments.json").write_text("[{}]", encoding="utf-8")
+            (work / "captions_plan.json").write_text(json.dumps({"bridges": [bridge]}), encoding="utf-8")
+            with mock.patch.object(sys, "argv", ["p4j", temp, "--draft-root", temp]), \
+                 self.assertRaisesRegex(SystemExit, "剪映当前不合并 bridge_to_next"):
+                module.main()
+
+    def test_bridge_width_matches_portrait_and_landscape_at_three_entries(self):
+        left, right = "我们先来看看", "你应该知道吗"
+        texts = {"L01.1": left, "L02.1": right}
+        cards = {
+            "L01.1": {"cards": [[left, ""]],
+                      "bridge_to_next": {"left_text": left, "right_text": right, "reason": "续句"}},
+            "L02.1": [[right, ""]],
+        }
+        contract = {"segments": [
+            {"key": key, "text": value, "word_texts": list(value)} for key, value in texts.items()
+        ]}
+        for aspect, rejected in (("portrait", True), ("landscape", False)):
+            with self.subTest(aspect=aspect), tempfile.TemporaryDirectory() as temp:
+                work = Path(temp)
+                words = []
+                rough = []
+                for si, (key, value) in enumerate(texts.items()):
+                    segment_words = []
+                    for ci, char in enumerate(value):
+                        pos = si * 6 + ci
+                        start = pos * 0.2
+                        ct = [{"c": char, "s": start, "e": start + 0.18}]
+                        segment_words.append({"i": pos, "w": char, "align_text": char, "char_times": ct})
+                        words.append({"t": char, "ws": start, "we": start + 0.18,
+                                      "align_text": char, "char_times": ct})
+                    rough.append({"line": key.split(".")[0], "part": 1,
+                                  "in": si * 1.2, "out": (si + 1) * 1.2,
+                                  "in_f": si * 72, "out_f": (si + 1) * 72,
+                                  "text": value, "words": segment_words,
+                                  "_rough_structure": {"playback_key": key}})
+                (work / "config.json").write_text('{"top_title":""}', encoding="utf-8")
+                (work / "word_track.json").write_text(json.dumps({"aspect": aspect, "words": words}), encoding="utf-8")
+                (work / "rough_segments.json").write_text(json.dumps(rough), encoding="utf-8")
+                (work / "cards.json").write_text(json.dumps(cards), encoding="utf-8")
+                with mock.patch.object(decision_contract, "validate_rough_workspace",
+                                       return_value={"_rough_contract": contract}):
+                    if rejected:
+                        with self.assertRaisesRegex(decision_contract.ContractError, "超过单行上限 10"):
+                            decision_contract.validate_workspace(work)
+                    else:
+                        self.assertEqual(decision_contract.validate_workspace(work)["card_count"], 2)
+                for script in ("核断点.py", "p3_分卡.py"):
+                    args = [sys.executable, "-B", str(SCRIPTS / script), temp]
+                    if script == "核断点.py":
+                        args.append("--json")
+                    result = subprocess.run(args, capture_output=True, text=True)
+                    self.assertEqual(result.returncode != 0, rejected, (script, result.stdout, result.stderr))
+                    if rejected:
+                        self.assertIn("超过单行上限 10", result.stdout + result.stderr)
+
+    def test_breakpoint_flags_sole_unbridged_single_char_segment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "word_track.json").write_text('{"aspect":"portrait"}', encoding="utf-8")
+            texts = ("的", "好", "带", "过来")
+            rough = [
+                {"line": i, "part": 1, "text": text, "words": [{"w": text}]}
+                for i, text in enumerate(texts)
+            ]
+            cards = {f"{i}.1": [[text, ""]] for i, text in enumerate(texts)}
+            cards["2.1"] = {"cards": cards["2.1"], "bridge_to_next": {
+                "left_text": "带", "right_text": "过来", "reason": "跨段续句",
+            }}
+            (work / "rough_segments.json").write_text(json.dumps(rough), encoding="utf-8")
+            (work / "cards.json").write_text(json.dumps(cards), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "核断点.py"), temp, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0)
+            orphan = json.loads(result.stdout)["problems"]["orphan_card"]
+            self.assertEqual([item["card"] for item in orphan], ["的"])
+            self.assertIn("退回粗剪或检查桥接", orphan[0]["hint"])
+
+    def test_three_entry_points_apply_same_bridge_checks(self):
+        texts = {"L1.1": "今天做完了之后", "L2.1": "休息一下"}
+        contract = {"segments": [
+            {"key": key, "text": text, "word_texts": list(text)} for key, text in texts.items()
+        ]}
+        rough = [
+            {"_rough_structure": {"playback_key": key}, "text": text,
+             "words": [{"w": ch} for ch in text]} for key, text in texts.items()
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "word_track.json").write_text("{}", encoding="utf-8")
+            (work / "rough_segments.json").write_text(json.dumps(rough), encoding="utf-8")
+            for left, expected_error in ((" 了之后", "精确"), ("了之后", "助词「了」")):
+                cards = {
+                    "L1.1": {"cards": [["今天做完", ""], ["了之后", ""]],
+                             "bridge_to_next": {"left_text": left, "right_text": "休息一下",
+                                                "reason": "跨段续句"}},
+                    "L2.1": [["休息一下", ""]],
+                }
+                with self.subTest(left=left):
+                    with self.assertRaisesRegex(decision_contract.ContractError, expected_error):
+                        decision_contract.validate_cards(cards, contract)
+                    (work / "cards.json").write_text(json.dumps(cards), encoding="utf-8")
+                    for script in ("核断点.py", "p3_分卡.py"):
+                        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / script), temp],
+                                                capture_output=True, text=True)
+                        self.assertNotEqual(result.returncode, 0, script)
+                        self.assertIn(expected_error, result.stdout + result.stderr, script)
+
+    def test_ascii_quantity_and_explicit_term_guards(self):
+        for words in (["HLA", "B27"], ["20", "26"]):
+            with self.subTest(words=words), self.assertRaises(CaptionBoundaryError):
+                validate_atomic_boundaries("".join(words), words, words)
+        validate_atomic_boundaries("这类腰痛经常复发", list("这类腰痛经常复发"), ["这类腰痛", "经常复发"])
+        validate_atomic_boundaries("AIOK", ["AI", "OK"], ["AI", "OK"])
+        for left, right in (("最少3", "年才够"), ("备孕三", "天了"), ("等待三", "年")):
+            text = left + right
+            with self.subTest(text=text), self.assertRaises(CaptionBoundaryError):
+                validate_atomic_boundaries(text, list(text), [left, right])
+        validate_atomic_boundaries("想要美白带妆", list("想要美白带妆"), ["想要美白", "带妆"])
+        with self.assertRaises(CaptionBoundaryError):
+            validate_atomic_boundaries("女孩子宫偏小", list("女孩子宫偏小"),
+                                       ["女孩子", "宫偏小"])
+        with self.assertRaises(CaptionBoundaryError):
+            validate_atomic_boundaries("想要美白带妆", list("想要美白带妆"),
+                                       ["想要美白", "带妆"], extra_terms=["白带"])
+
+    def test_breakpoint_cli_soft_head_and_explicit_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+
+            def check(rows, *args):
+                (work / "cards.json").write_text(
+                    json.dumps({"a": [[row, ""] for row in rows]}), encoding="utf-8"
+                )
+                result = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS / "核断点.py"), temp, "--json", *args],
+                    capture_output=True, text=True,
+                )
+                return result.returncode, json.loads(result.stdout)["problems"]
+
+            status, issues = check(["小心", "着凉了"])
+            self.assertEqual(status, 0)
+            self.assertEqual(issues["particle_head"][0]["card"], "着凉了")
+            self.assertEqual(check(["想要美白", "带妆"], "--strict")[0], 0)
+            for source in ("--terms", "custom_terms.json"):
+                args = ["--terms", "白带"] if source == "--terms" else []
+                if not args:
+                    (work / source).write_text('["白带"]', encoding="utf-8")
+                with self.subTest(source=source):
+                    status, issues = check(["想要美白", "带妆"], *args)
+                    self.assertEqual(status, 2)
+                    self.assertIn("白带", issues["hard_contract"][0]["error"])
+
+    def test_p3_end_to_end_enforces_boundary_and_custom_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            text = "那是精索静脉曲张呢"
+            words = []
+            track_words = []
+            for idx, ch in enumerate(text):
+                s = round(idx * 0.25, 3)
+                e = round(s + 0.22, 3)
+                ct = [{"c": ch, "s": s, "e": e}]
+                words.append({"i": idx, "w": ch, "align_text": ch, "char_times": ct})
+                track_words.append({"t": ch, "ws": s, "we": e, "align_text": ch, "char_times": ct})
+            (work / "config.json").write_text(json.dumps({"top_title": ""}), encoding="utf-8")
+            (work / "word_track.json").write_text(
+                json.dumps({"aspect": "portrait", "words": track_words, "voiced_spans": [[0.0, 2.5]]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (work / "rough_segments.json").write_text(
+                json.dumps([{
+                    "line": "L01",
+                    "part": 1,
+                    "in": 0.0,
+                    "out": 2.5,
+                    "in_f": 0,
+                    "out_f": 150,
+                    "text": text,
+                    "words": words,
+                    "_rough_structure": {"playback_key": "L01.1"},
+                }], ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (work / "custom_terms.json").write_text(
+                json.dumps(["精索静脉曲张"], ensure_ascii=False), encoding="utf-8"
+            )
+            self.assertEqual(load_workspace_terms(work), ("精索静脉曲张",))
+
+            def run_p3(card_rows):
+                (work / "cards.json").write_text(
+                    json.dumps({"L01.1": [[c, ""] for c in card_rows]}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS / "p3_分卡.py"), str(work)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            bad_term = run_p3(["那是精索静", "脉曲张呢"])
+            self.assertNotEqual(bad_term.returncode, 0)
+            self.assertIn("精索静脉曲张", bad_term.stdout + bad_term.stderr)
+
+            bad_orphan = run_p3(["那是精索静脉曲张", "呢"])
+            self.assertNotEqual(bad_orphan.returncode, 0)
+            self.assertIn("单字孤卡", bad_orphan.stdout + bad_orphan.stderr)
+
+            good = run_p3(["那是", "精索静脉曲张呢"])
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertTrue((work / "captions_plan.json").is_file())
+
+    def test_user_approved_fcpxml_corpus_has_zero_false_positives(self):
+        import xml.etree.ElementTree as ET
+
+        sample_root = ROOT / "样本库"
+        checked_files = 0
+        checked_clips = 0
+        known_true_positives = 0
+        for xml_path in sorted(sample_root.rglob("*.fcpxml")):
+            if xml_path.name.startswith(("AI", "P1_", "P2-P4", "G1_")) or any(
+                tag in xml_path.name for tag in ("AI版", "AI初稿", "AI第", "共同长初稿")
+            ):
+                continue
+            tree = ET.parse(xml_path)
+            lane_counts: dict[str, int] = {}
+            for title in tree.iter("title"):
+                lane = title.attrib.get("lane")
+                if lane and any(ts.text for ts in title.iter("text-style")):
+                    lane_counts[lane] = lane_counts.get(lane, 0) + 1
+            if not lane_counts:
+                continue
+            main_lane = max(lane_counts, key=lane_counts.get)
+            has_base_captions = False
+            for clip in tree.iter():
+                if clip.tag not in ("asset-clip", "clip", "mc-clip", "sync-clip", "ref-clip", "gap"):
+                    continue
+                titles = [
+                    "".join(ts.text or "" for ts in node.iter("text-style")).strip()
+                    for node in clip.findall("title")
+                    if node.attrib.get("lane") == main_lane
+                ]
+                titles = [t for t in titles if t and "\n" not in t]
+                if not titles:
+                    continue
+                has_base_captions = True
+                checked_clips += 1
+                joined = "".join(titles)
+                validate_atomic_boundaries(
+                    joined, list(joined), titles, label=f"{xml_path.name}:{clip.attrib.get('offset', '')}"
+                )
+                if xml_path.name == "从怀疑到认可课程和团队.fcpxml" and (
+                    "有价值的这种工具的|的一个地基吧" in "|".join(titles)
+                ):
+                    with self.assertRaisesRegex(CaptionBoundaryError, "以结构助词「的」起首"):
+                        validate_card_sequence(titles, label=xml_path.name)
+                    known_true_positives += 1
+                else:
+                    validate_card_sequence(titles, label=xml_path.name)
+            if has_base_captions:
+                checked_files += 1
+        self.assertGreaterEqual(checked_files, 15)
+        self.assertGreaterEqual(checked_clips, 50)
+        self.assertEqual(known_true_positives, 1)
 
 
 class ExpressionReviewTests(unittest.TestCase):
