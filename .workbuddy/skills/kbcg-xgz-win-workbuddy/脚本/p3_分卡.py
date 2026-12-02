@@ -11,9 +11,17 @@
 用字符级时码生成 captions_plan.json，并处理显式 bridge_to_next 字幕桥接。
 生产交付禁止绕过 rough_segments.json。
 """
-import json, sys, os, re, unicodedata
+import json, sys, os, re
 
-from caption_boundary_contract import CaptionBoundaryError, validate_atomic_boundaries
+from caption_boundary_contract import (
+    CaptionBoundaryError,
+    clen,
+    max_chars_for_aspect,
+    load_workspace_terms,
+    resolve_bridge_exemptions,
+    validate_atomic_boundaries,
+    validate_card_sequence,
+)
 
 WORK = sys.argv[1]
 FPS = 60
@@ -34,8 +42,8 @@ FIRST_CARD_SNAP_F = 2               # 首字距视频切口≤2帧时，首卡�
 PROFILES = {
     # DSCF2925 4K 横版：AI 版最长 15 字的卡被用户按句法/意群
     # 重切，精调版 237 张基础字幕 max=13，且没有用卡内换行逃避。
-    'landscape': {'max_chars': 13.0, 'name': '横版 16:9'},
-    'portrait':  {'max_chars': 10.0, 'name': '竖版 9:16'},
+    'landscape': {'name': '横版 16:9'},
+    'portrait':  {'name': '竖版 9:16'},
 }
 
 rough_path = f'{WORK}/rough_segments.json'
@@ -50,15 +58,8 @@ else:
 track = json.load(open(f'{WORK}/word_track.json'))
 ar = track.get('aspect', 'landscape')
 P = PROFILES.get(ar, PROFILES['landscape'])
-MAX_CHARS = P['max_chars']
+MAX_CHARS = max_chars_for_aspect(ar)
 VOICE_SPANS = track.get('voiced_spans') or []
-
-def clen(s):
-    """字符宽度：CJK 全角计 1，拉丁/数字/空格/标点计 0.5。
-    出处 Netflix 韩语分册「Latin characters, spaces, punctuation count as 0.5 character」。
-    一律 len() 会把「叫做loopengineer」误算成 14 字触顶而强行切开。"""
-    return sum(1.0 if unicodedata.east_asian_width(c) in ('W', 'F') else 0.5 for c in s)
-
 
 def _no_cards(reason):
     """生产铁闸：cards 决策有任何缺口都中止。"""
@@ -106,17 +107,18 @@ def load_cards():
             f'缺 {missing or "无"}；多 {extra or "无"}'
         )
     by_key = {segment_key(s, i): s for i, s in enumerate(segs)}
+    try:
+        extra_terms = load_workspace_terms(WORK)
+    except CaptionBoundaryError as exc:
+        return _no_cards(str(exc))
     normalized = {}
-    bridge_specs = []
     for key in expected:
         entry = cards[key]
-        bridge = None
         if isinstance(entry, dict):
             extra_fields = sorted(set(entry) - {'cards', 'bridge_to_next'})
             if extra_fields:
                 return _no_cards(f'{key} 对象存在未知字段 {extra_fields}')
             frags = entry.get('cards')
-            bridge = entry.get('bridge_to_next')
         else:
             frags = entry
         if not isinstance(frags, list) or not frags:
@@ -166,62 +168,31 @@ def load_cards():
                 [w['w'] for w in (by_key[key].get('words') or [])],
                 aligned,
                 label=key,
+                extra_terms=extra_terms,
             )
         except CaptionBoundaryError as exc:
             return _no_cards(str(exc))
         normalized[key] = frags
-        if bridge is not None:
-            if not isinstance(bridge, dict) or set(bridge) != {'left_text', 'right_text', 'reason'}:
-                return _no_cards(
-                    f'{key}.bridge_to_next 必须且只能包含 left_text/right_text/reason'
-                )
-            if any(not isinstance(bridge.get(k), str) or not bridge[k].strip()
-                   for k in ('left_text', 'right_text', 'reason')):
-                return _no_cards(f'{key}.bridge_to_next 三个字段都必须是非空字符串')
-            bridge_specs.append({'left_key': key, **bridge})
 
-    # 桥接只允许声明在前段，并且只能消费「前段末卡 + 紧邻后段首卡」。
-    # 两段原 cards 仍各自文本守恒；桥接只改变最终 XML 的显示承载方式。
-    key_pos = {key: i for i, key in enumerate(expected)}
-    used_cards = set()
-    for bridge in bridge_specs:
-        li = key_pos[bridge['left_key']]
-        if li + 1 >= len(expected):
-            return _no_cards(f'{bridge["left_key"]}.bridge_to_next 位于最后一段，后面没有紧邻段')
-        right_key = expected[li + 1]
-        left_frags, right_frags = normalized[bridge['left_key']], normalized[right_key]
-        left_text = left_frags[-1][0]
-        right_text = right_frags[0][0]
-        if bridge['left_text'] != left_text:
-            return _no_cards(
-                f'{bridge["left_key"]}.bridge_to_next.left_text 必须精确等于前段末卡「{left_text}」'
+    # 原卡各自守恒；桥接只改变最终 XML 的显示承载方式。
+    try:
+        bridged_by_key, bridge_specs = resolve_bridge_exemptions(
+            expected, {key: [c[0] for c in rows] for key, rows in normalized.items()},
+            cards, max_chars=MAX_CHARS,
+        )
+    except CaptionBoundaryError as exc:
+        return _no_cards(str(exc))
+
+    for key in expected:
+        bridged_indices = bridged_by_key[key]
+        try:
+            validate_card_sequence(
+                [c[0] for c in normalized[key]],
+                bridged_indices=bridged_indices,
+                label=key,
             )
-        if bridge['right_text'] != right_text:
-            return _no_cards(
-                f'{bridge["left_key"]}.bridge_to_next.right_text 必须精确等于紧邻后段首卡「{right_text}」'
-            )
-        merged_text = left_text + right_text
-        if clen(merged_text) > MAX_CHARS:
-            return _no_cards(
-                f'{bridge["left_key"]}.bridge_to_next 合并后「{merged_text}」宽 '
-                f'{clen(merged_text):.1f} 字，超过 {P["name"]} 单行上限 {MAX_CHARS:.0f} 字'
-            )
-        endpoints = {(li, len(left_frags) - 1), (li + 1, 0)}
-        overlap = used_cards & endpoints
-        if overlap:
-            return _no_cards(
-                f'{bridge["left_key"]}.bridge_to_next 与另一桥接重复消费字幕卡 {sorted(overlap)}'
-            )
-        used_cards |= endpoints
-        bridge.update({
-            'left_si': li,
-            'right_si': li + 1,
-            'right_key': right_key,
-            'left_card_index': len(left_frags) - 1,
-            'right_card_index': 0,
-            'left_text': left_text,
-            'right_text': right_text,
-        })
+        except CaptionBoundaryError as exc:
+            return _no_cards(str(exc))
     return normalized, bridge_specs
 CARDS, BRIDGE_SPECS = load_cards()
 BRIDGE_CARD_IDS = {
