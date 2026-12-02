@@ -118,13 +118,27 @@ def root_entry(draft: Path, meta: dict, content_size: int) -> dict:
 def main() -> int:
     args = parser().parse_args()
     draft = args.draft.expanduser().resolve()
+    root_meta = (args.root_meta or (draft.parent / "root_meta_info.json")).expanduser().resolve()
     info = draft / "draft_info.json"
     content = draft / "draft_content.json"
     meta_path = draft / "draft_meta_info.json"
     if not all(path.is_file() for path in (info, content, meta_path)):
         raise SystemExit("⛔ 草稿未通过基础文件完整性检查")
     if info.read_bytes() != content.read_bytes():
-        raise SystemExit("⛔ draft_info.json 与 draft_content.json 不一致")
+        raise SystemExit(
+            "⛔ draft_info.json 与 draft_content.json 字节不一致，拒绝登记（剪映加密接管后可能出现）。\n"
+            f"1. 将同名旧稿移到备份位置，腾出原目录 {draft}。\n"
+            f"2. 打开本次使用的索引 {root_meta}，在 all_draft_store 中核对 draft_fold_path 是否指向原目录 {draft}，"
+            "或核对 draft_id 是否与备份草稿的 draft_meta_info.json 一致。只清理与本次失败草稿匹配的条目，保留其他同名草稿。\n"
+            "3. 按原交付方式生成明文新稿，替换命令中的占位符。\n"
+            '   单期：在 Skill 目录运行 "%PY%" 脚本_win/pipeline.py finalize "<原工作目录>" jianying\n'
+            '   多期：在剪辑工作台目录运行 "%PY%" 工具/合并草稿.py "<原日期文件夹>" --only "<原各期名称，按原顺序用英文逗号分隔>"\n'
+            "4. 两个入口都会在验收后自动登记。若索引中仍有其他同名草稿，新稿须使用索引中唯一的目录名。"
+            "若按原名生成后登记被拒，将明文新稿目录改为未占用的名称（如原名加「_恢复版」），"
+            "同步更新新稿 draft_meta_info.json 中的 draft_name、draft_fold_path 和 draft_json_file，使其对应新目录。\n"
+            "   若新稿验收通过但尚未登记，在 Skill 目录用实际的新草稿目录重新登记：\n"
+            f'   "%PY%" 脚本/p4j_登记草稿箱.py "<实际生成的新草稿目录>" --root-meta "{root_meta}"'
+        )
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     # 分隔符归一化后再比：剪映自己写 draft_fold_path 用正斜杠（本机 256 份可读真实草稿
     # 0 例外），而 str(Path) 在 Windows 上是反斜杠 —— 直接字符串相等在 Windows 上必然假失败。
@@ -133,7 +147,6 @@ def main() -> int:
     if fold_norm != os.path.normpath(str(draft)) or meta.get("draft_name") != draft.name:
         raise SystemExit("⛔ 草稿目录与 draft_meta_info.json 不一致")
 
-    root_meta = (args.root_meta or (draft.parent / "root_meta_info.json")).expanduser().resolve()
     base_dir = root_meta.parent
     if not base_dir.is_dir():
         raise SystemExit(f"⛔ 草稿箱索引所在目录不存在: {base_dir}")
