@@ -116,7 +116,7 @@
 
 不确定是语音还是转写时先标记复核，不得直接按语义猜一个文本后强行贴到音频。
 
-`keep.json` 在内容地图基础上做逐词三态决策：当前主线之外的 `candidate` / `exclude` 块必须全部 `drop`；`selected` 块再精删口头语和冗余。候选块是内容地图里给其他成片保留的索引，不是当前片的待定音频。若复核后改变块级取舍，先同步更新 `decision`、`selected_story`、Hook 和 review，再写下游文件。
+`keep.json` 在内容地图基础上做逐词三态决策。当前主线之外的 `candidate / exclude` 块须全部进入 `keep.drop`。需要精删 `selected` 块内的口头语或冗余时，先拆分或调整主题块，同步更新 `decision`、`selected_story`、Hook 和 review。留删自检、结构预检、p1q 和新锁冻结都要求主题块覆盖实际词轴，且 `selected` 与 `keep.drop` 互斥。
 
 当两个相邻词都要保留，却必须在其间建立结构段边界时，在 `keep.json.split_after` 写前一词下标。例如 `"split_after": [57]` 表示在词 57 后断段。下标必须严格递增、不重复、不越界，且该词和词 58 都不能位于 `drop`；删除区本身已有边界，不再写 `split_after`。它不负责字幕断句。
 

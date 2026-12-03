@@ -12,6 +12,7 @@ import sys, os, json, subprocess, wave, unicodedata, hashlib, math
 from pathlib import Path
 import numpy as np, torch
 
+import decision_contract
 from expression_review_contract import (
     ExpressionReviewError,
     validate_review as validate_expression_review,
@@ -185,12 +186,20 @@ for _pos, _item in enumerate(_contract.get('boundary_exceptions', [])):
     except (KeyError, OSError, TypeError, ValueError) as _e:
         fails.append(f'A0R boundary_exceptions[{_pos}] 非法：{_e}')
 try:
+    # F1 冻结前走严格新审；交付时仅按本次复验通过的锁选择兼容规则。
+    legacy_lock = False
+    if CHECK_CAPS and (Path(WORK) / 'decision_lock.json').exists():
+        lock = decision_contract.verify(Path(WORK))
+        legacy_lock = lock['schema'] == decision_contract.LEGACY_LOCK_SCHEMA
     validate_expression_review(
         _expression_review,
         track_path=Path(f'{WORK}/word_track.json'),
         track=_wt_,
         keep=_contract,
+        legacy_lock=legacy_lock,
     )
+except decision_contract.ContractError as _e:
+    fails.append(f'A0E 决策锁复验失败：{_e}')
 except ExpressionReviewError as _e:
     fails.append(f'A0E expression_review 与当前词轴/keep 不一致：{_e}')
 _retained_long_pauses = [

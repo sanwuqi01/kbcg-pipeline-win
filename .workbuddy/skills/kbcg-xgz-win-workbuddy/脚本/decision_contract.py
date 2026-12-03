@@ -4,6 +4,7 @@
 
 用法：
   decision_contract.py validate-keep <工作目录>
+  decision_contract.py preflight <工作目录>
   decision_contract.py validate <工作目录>
   decision_contract.py freeze   <工作目录> [--force]
   decision_contract.py verify   <工作目录>
@@ -13,6 +14,11 @@ cards 属于冻结后的字幕包装，不进入粗剪锁。finalize 只调 veri
 不得在锁后重建词轴、建段或改写粗剪决策。
 """
 from __future__ import annotations
+
+import sys
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 
 import argparse
 import datetime as _dt
@@ -41,10 +47,12 @@ from caption_boundary_contract import (
 )
 
 
+# @5 冻结时强制主题块与删词互斥、核对全部新格式开头候选、拦截未复核的边界草案。
 # @4 把口语微成分/词轴外残声逐项裁决纳入冻结合同；
 # @3 把「每个最终段的头尾余量」纳入冻结合同；
 # @2 只审真实切口，会放过首尾贴字的中间段。
-LOCK_SCHEMA = "kbcg-xgz/decision_lock@4"
+LEGACY_LOCK_SCHEMA = "kbcg-xgz/decision_lock@4"
+LOCK_SCHEMA = "kbcg-xgz/decision_lock@5"
 PORTFOLIO_SCHEMA = "kbcg-xgz/interview_portfolio@1"
 BASE_LOCKED_FILES = (
     "config.json",
@@ -63,6 +71,7 @@ ACOUSTIC_CH_RE = re.compile(r"[0-9A-Za-z㐀-䶿一-鿿぀-ヿ]")
 MATERIAL_TYPES = {"single_speaker", INTERVIEW_TYPE, "multi_speaker", "unknown"}
 CONTENT_DECISIONS = {"selected", "candidate", "exclude"}
 CUT_REVIEW_SCHEMA = "kbcg-xgz/cut_review@2"
+CUT_MARGIN_DRAFT_PREFIX = "【自动边界草案；待 Agent/人工逐段听审复核签字】"
 ANALYSIS_FPS = 60
 HEAD_ROOM_TARGET_F = 2
 TAIL_ROOM_TARGET_F = 11
@@ -627,39 +636,20 @@ def _validate_basic_review(review: Any, label: str) -> dict[str, Any]:
     }
 
 
-def validate_content_plan(
-    data: Any,
-    word_count: int,
-    drop_spans: list[tuple[int, int]] | None = None,
-    material_type: str = "single_speaker",
-) -> dict[str, Any]:
-    """校验逐词删留之前的全素材内容地图与开头候选。"""
-    if not isinstance(data, dict):
-        raise ContractError("content_plan.json 必须是对象")
-    context: dict[str, str] = {}
-    for field in ("goal", "audience", "main_claim"):
-        value = data.get(field)
-        if not isinstance(value, str) or not value.strip():
-            raise ContractError(f"content_plan.{field} 必须是非空字符串")
-        context[field] = value.strip()
-
+def _topic_block_map(data: dict[str, Any], word_count: int | None = None) -> dict[str, dict[str, Any]]:
     blocks = data.get("topic_blocks")
     if not isinstance(blocks, list) or not blocks:
         raise ContractError("content_plan.topic_blocks 必须是非空数组")
     expected_start = 0
-    block_ids: set[str] = set()
     blocks_by_id: dict[str, dict[str, Any]] = {}
-    decisions_by_word: list[str] = []
-    decision_counts = {decision: 0 for decision in sorted(CONTENT_DECISIONS)}
     for pos, block in enumerate(blocks):
         if not isinstance(block, dict):
             raise ContractError(f"content_plan.topic_blocks[{pos}] 必须是对象")
         block_id = block.get("block_id")
         if not isinstance(block_id, str) or not block_id.strip():
             raise ContractError(f"content_plan.topic_blocks[{pos}].block_id 不得为空")
-        if block_id in block_ids:
+        if block_id in blocks_by_id:
             raise ContractError(f"content_plan.topic_blocks block_id 重复: {block_id}")
-        block_ids.add(block_id)
         start, end = block.get("start_word"), block.get("end_word")
         if not _is_index(start) or not _is_index(end):
             raise ContractError(
@@ -670,34 +660,114 @@ def validate_content_plan(
                 "content_plan.topic_blocks 必须从 0 开始无缝覆盖全词轴；"
                 f"block[{pos}].start_word={start}，期望 {expected_start}"
             )
-        if end < start or end >= word_count:
+        if end < start or (word_count is not None and end >= word_count):
             raise ContractError(
                 f"content_plan.topic_blocks[{pos}] 区间非法 [{start},{end}]"
             )
         decision = block.get("decision")
-        if decision not in CONTENT_DECISIONS:
+        if not isinstance(decision, str) or decision not in CONTENT_DECISIONS:
             raise ContractError(
                 f"content_plan.topic_blocks[{pos}].decision 必须是 "
                 "selected / candidate / exclude"
             )
-        for field in ("role", "reason"):
-            if not isinstance(block.get(field), str) or not block[field].strip():
-                raise ContractError(
-                    f"content_plan.topic_blocks[{pos}].{field} 不得为空"
-                )
-        decisions_by_word.extend([decision] * (end - start + 1))
-        decision_counts[decision] += 1
         blocks_by_id[block_id] = {
             "start": start,
             "end": end,
             "decision": decision,
         }
         expected_start = end + 1
-    if expected_start != word_count:
+    if word_count is not None and expected_start != word_count:
         raise ContractError(
             f"content_plan.topic_blocks 未覆盖到词轴末尾："
-            f"已到 {expected_start - 1}，应到 {word_count - 1}"
+            f"未覆盖词下标 [{expected_start}, {word_count - 1}]"
         )
+    return blocks_by_id
+
+
+def _content_hook_ranges(
+    data: dict, blocks_by_id: dict, *, legacy_lock: bool = False
+) -> dict[str, list[tuple[int, int]]]:
+    candidates = data.get("hook_candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ContractError("content_plan.hook_candidates 至少需要一个开头候选（可为 natural_premise）")
+    candidate_ranges: dict[str, list[tuple[int, int]]] = {}
+    for pos, candidate in enumerate(candidates):
+        if not isinstance(candidate, dict):
+            raise ContractError(f"content_plan.hook_candidates[{pos}] 必须是对象")
+        candidate_id = candidate.get("candidate_id")
+        if not isinstance(candidate_id, str) or not candidate_id.strip():
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}].candidate_id 必须是非空字符串"
+            )
+        if candidate_id in candidate_ranges:
+            raise ContractError(f"content_plan.hook_candidates id 重复: {candidate_id}")
+        if not legacy_lock and ("segment_ids" in candidate or "segment_id" in candidate):
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}] 只允许 block_ids 引用主题块；"
+                "segment_ids / segment_id 属于 structure.json"
+            )
+        hook_block_ids = candidate.get("block_ids")
+        if not isinstance(hook_block_ids, list) or not hook_block_ids:
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}].block_ids 必须是非空数组，"
+                "引用 selected 主题块的 block_id；segment_ids 用于 structure.json"
+            )
+        if any(not isinstance(block_id, str) for block_id in hook_block_ids):
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}].block_ids 只能是字符串"
+            )
+        if len(hook_block_ids) != len(set(hook_block_ids)):
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}].block_ids 不得重复"
+            )
+        unknown = [block_id for block_id in hook_block_ids if block_id not in blocks_by_id]
+        if unknown:
+            raise ContractError(
+                f"content_plan.hook_candidates[{pos}] 引用不存在的块: {unknown}"
+            )
+        for field in ("hook_type", "strength_reason", "open_loop_reason"):
+            if not isinstance(candidate.get(field), str) or not candidate[field].strip():
+                raise ContractError(
+                    f"content_plan.hook_candidates[{pos}].{field} 不得为空"
+                )
+        if any(blocks_by_id[block_id]["decision"] != "selected" for block_id in hook_block_ids):
+            raise ContractError(
+                f"开头候选 {candidate_id} 只能引用当前成片的 selected 内容块"
+            )
+        candidate_ranges[candidate_id] = [
+            (blocks_by_id[block_id]["start"], blocks_by_id[block_id]["end"])
+            for block_id in hook_block_ids
+        ]
+    return candidate_ranges
+
+
+def validate_content_plan(
+    data: Any,
+    word_count: int,
+    drop_spans: list[tuple[int, int]] | None = None,
+    material_type: str = "single_speaker",
+    *,
+    legacy_lock: bool = False,
+) -> dict[str, Any]:
+    """校验逐词删留之前的全素材内容地图与开头候选。"""
+    if not isinstance(data, dict):
+        raise ContractError("content_plan.json 必须是对象")
+    context: dict[str, str] = {}
+    for field in ("goal", "audience", "main_claim"):
+        value = data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ContractError(f"content_plan.{field} 必须是非空字符串")
+        context[field] = value
+
+    blocks_by_id = _topic_block_map(data, word_count)
+    decision_counts = {decision: 0 for decision in sorted(CONTENT_DECISIONS)}
+    for pos, block in enumerate(data["topic_blocks"]):
+        for field in ("role", "reason"):
+            if not isinstance(block.get(field), str) or not block[field].strip():
+                raise ContractError(
+                    f"content_plan.topic_blocks[{pos}].{field} 不得为空"
+                )
+        decision_counts[block["decision"]] += 1
     if not decision_counts["selected"]:
         raise ContractError("content_plan 至少要有一个 selected 内容块")
 
@@ -952,51 +1022,7 @@ def validate_content_plan(
                     raise ContractError(f"{label}.{field} 不得为空")
         interview_output["question_context_bridge_count"] = len(bridge_ids)
 
-    candidates = data.get("hook_candidates")
-    if not isinstance(candidates, list) or not candidates:
-        raise ContractError("content_plan.hook_candidates 至少需要一个开头候选（可为 natural_premise）")
-    candidate_ranges: dict[str, list[tuple[int, int]]] = {}
-    for pos, candidate in enumerate(candidates):
-        if not isinstance(candidate, dict):
-            raise ContractError(f"content_plan.hook_candidates[{pos}] 必须是对象")
-        candidate_id = candidate.get("candidate_id")
-        if not isinstance(candidate_id, str) or not candidate_id.strip():
-            raise ContractError(
-                f"content_plan.hook_candidates[{pos}].candidate_id 不得为空"
-            )
-        if candidate_id in candidate_ranges:
-            raise ContractError(f"content_plan.hook_candidates id 重复: {candidate_id}")
-        hook_block_ids = candidate.get("block_ids")
-        if not isinstance(hook_block_ids, list) or not hook_block_ids:
-            raise ContractError(
-                f"content_plan.hook_candidates[{pos}].block_ids 必须是非空数组"
-            )
-        if any(not isinstance(block_id, str) for block_id in hook_block_ids):
-            raise ContractError(
-                f"content_plan.hook_candidates[{pos}].block_ids 只能是字符串"
-            )
-        if len(hook_block_ids) != len(set(hook_block_ids)):
-            raise ContractError(
-                f"content_plan.hook_candidates[{pos}].block_ids 不得重复"
-            )
-        unknown = [block_id for block_id in hook_block_ids if block_id not in blocks_by_id]
-        if unknown:
-            raise ContractError(
-                f"content_plan.hook_candidates[{pos}] 引用不存在的块: {unknown}"
-            )
-        for field in ("hook_type", "strength_reason", "open_loop_reason"):
-            if not isinstance(candidate.get(field), str) or not candidate[field].strip():
-                raise ContractError(
-                    f"content_plan.hook_candidates[{pos}].{field} 不得为空"
-                )
-        if any(blocks_by_id[block_id]["decision"] != "selected" for block_id in hook_block_ids):
-            raise ContractError(
-                f"开头候选 {candidate_id} 只能引用当前成片的 selected 内容块"
-            )
-        candidate_ranges[candidate_id] = [
-            (blocks_by_id[block_id]["start"], blocks_by_id[block_id]["end"])
-            for block_id in hook_block_ids
-        ]
+    candidate_ranges = _content_hook_ranges(data, blocks_by_id, legacy_lock=legacy_lock)
     selected_hook = data.get("selected_hook")
     if not isinstance(selected_hook, str) or selected_hook not in candidate_ranges:
         raise ContractError("content_plan.selected_hook 必须引用一个 hook candidate_id")
@@ -1072,21 +1098,9 @@ def validate_content_plan(
         })
     review["sample_pairs"] = normalized_pairs
     if drop_spans is not None:
-        drop_mask = [False] * word_count
-        for start, end in drop_spans:
-            for index in range(start, end + 1):
-                drop_mask[index] = True
-        leaked = [
-            index
-            for index, decision in enumerate(decisions_by_word)
-            if decision != "selected" and not drop_mask[index]
-        ]
-        if leaked:
-            raise ContractError(
-                "content_plan 中未选入当前主线的 candidate/exclude 词必须全部进入 "
-                "keep.drop；未删除词下标: "
-                + ", ".join(map(str, leaked[:12]))
-            )
+        conflicts = _topic_drop_conflicts(blocks_by_id, drop_spans, legacy_lock=legacy_lock)
+        if conflicts:
+            raise ContractError("\n".join(conflicts))
     return {
         **context,
         "selected_story": selected_story,
@@ -1556,13 +1570,16 @@ def _validate_edit_structure_and_rough(
     segments: Any,
     structure: Any,
     rough: Any,
+    planned_ids: set[str],
+    *,
+    legacy_lock: bool,
 ) -> dict[str, Any]:
     """复用 p2 的唯一结构语义，并断言 rough 是精确投影。"""
     p2 = _p2_module()
     try:
         source, source_index = p2._validate_segments(segments)
         context, selected_hook, hook_segment_ids, sequence, repeat_groups = p2._validate_structure(
-            structure, source_index
+            structure, source_index, planned_ids, legacy_lock=legacy_lock
         )
         expected = p2.compile_rough_segments(
             source,
@@ -1698,6 +1715,8 @@ def validate_cut_review(
     rough_contract: dict[str, Any],
     split_after: set[int] | None = None,
     pause_after: set[int] | None = None,
+    *,
+    legacy_lock: bool = False,
 ) -> dict[str, Any]:
     """校验每个最终段的头尾余量，以及真实删接/重排切口。"""
     if not isinstance(data, dict):
@@ -1737,21 +1756,18 @@ def validate_cut_review(
         for field in ("head_note", "tail_note"):
             if not isinstance(review_row.get(field), str) or not review_row[field].strip():
                 raise ContractError(f"{label}.{field} 不得为空")
-        if review_row["head_preroll_frames"] < HEAD_ROOM_TARGET_F:
-            exception = review_row.get("head_margin_exception")
-            if not isinstance(exception, str) or not exception.strip():
+        for side, frames, target in (
+            ("head", "head_preroll_frames", HEAD_ROOM_TARGET_F),
+            ("tail", "tail_release_frames", TAIL_ROOM_TARGET_F),
+        ):
+            field = f"{side}_margin_exception"
+            exception = review_row.get(field)
+            if (not legacy_lock and isinstance(exception, str)
+                    and exception.lstrip().startswith(CUT_MARGIN_DRAFT_PREFIX)):
+                raise ContractError(f"{label}.{field} 仍为待复核草案，听审后请写入确认的安全上界")
+            if review_row[frames] < target and (not isinstance(exception, str) or not exception.strip()):
                 raise ContractError(
-                    f"{label} 段头仅 {review_row['head_preroll_frames']}帧 < "
-                    f"默认 {HEAD_ROOM_TARGET_F}帧；必须记录前方被删声音/"
-                    "紧邻发音或素材起点这一安全上界"
-                )
-        if review_row["tail_release_frames"] < TAIL_ROOM_TARGET_F:
-            exception = review_row.get("tail_margin_exception")
-            if not isinstance(exception, str) or not exception.strip():
-                raise ContractError(
-                    f"{label} 段尾仅 {review_row['tail_release_frames']}帧 < "
-                    f"默认 {TAIL_ROOM_TARGET_F}帧；必须记录下一发音/drop/"
-                    "素材尾这一安全上界"
+                    f"{label}.{field} 必须记录安全上界（{frames}={review_row[frames]}，目标 {target} 帧）"
                 )
 
     expected = [
@@ -1821,7 +1837,7 @@ def validate_cut_review(
     }
 
 
-def validate_keep_stage(work: Path) -> dict[str, Any]:
+def validate_keep_stage(work: Path, *, legacy_lock: bool = False) -> dict[str, Any]:
     """p1a2 前的早期闸门；采访额外校验 speaker_turns。"""
     work = work.resolve()
     config = _read_json(work / "config.json")
@@ -1835,6 +1851,7 @@ def validate_keep_stage(work: Path) -> dict[str, Any]:
         len(words),
         spans["drop"],
         material_type,
+        legacy_lock=legacy_lock,
     )
     wrong_sample_types = [
         pair["name"]
@@ -1874,10 +1891,10 @@ def validate_keep_stage(work: Path) -> dict[str, Any]:
     }
 
 
-def validate_rough_workspace(work: Path) -> dict[str, Any]:
+def validate_rough_workspace(work: Path, *, legacy_lock: bool = False) -> dict[str, Any]:
     """校验并汇总可独立冻结的粗剪，不读取任何字幕包装文件。"""
     work = work.resolve()
-    keep_summary = validate_keep_stage(work)
+    keep_summary = validate_keep_stage(work, legacy_lock=legacy_lock)
     word_count = keep_summary["word_count"]
     segments = _read_json(work / "segments.json")
     track_words = validate_word_track(_read_json(work / "word_track.json"))
@@ -1888,6 +1905,7 @@ def validate_rough_workspace(work: Path) -> dict[str, Any]:
             track_path=work / "word_track.json",
             track=_read_json(work / "word_track.json"),
             keep=_read_json(work / "keep.json"),
+            legacy_lock=legacy_lock,
         )
     except ExpressionReviewError as exc:
         raise ContractError(f"expression_review 未闭环: {exc}") from exc
@@ -1914,17 +1932,14 @@ def validate_rough_workspace(work: Path) -> dict[str, Any]:
         )
     structure = _read_json(work / "structure.json")
     rough = _read_json(work / "rough_segments.json")
-    structure_summary = _validate_edit_structure_and_rough(segments, structure, rough)
     content_summary = keep_summary["content_summary"]
-    for field in ("goal", "audience", "main_claim"):
-        if structure_summary["context"][field] != content_summary[field]:
-            raise ContractError(
-                f"structure.json.{field} 必须与 content_plan.json 完全一致"
-            )
-    if structure_summary["selected_hook"] != content_summary["selected_hook"]:
-        raise ContractError(
-            "structure.json.selected_hook 必须与 content_plan.json.selected_hook 一致"
-        )
+    structure_summary = _validate_edit_structure_and_rough(
+        segments, structure, rough, set(content_summary["candidate_ranges"]),
+        legacy_lock=legacy_lock,
+    )
+    differences = _structure_field_differences(content_summary, structure, legacy_lock=legacy_lock)
+    if differences:
+        raise ContractError("\n".join(differences))
     hook_ranges = content_summary["candidate_ranges"][content_summary["selected_hook"]]
     outside = [
         index
@@ -1944,6 +1959,7 @@ def validate_rough_workspace(work: Path) -> dict[str, Any]:
         rough_contract,
         set(keep_summary["spans"]["split_after"]),
         pause_compress_boundaries(expression_data),
+        legacy_lock=legacy_lock,
     )
     return {
         "word_count": word_count,
@@ -2027,8 +2043,8 @@ def freeze(work: Path, *, force: bool = False) -> dict[str, Any]:
 def verify(work: Path) -> dict[str, Any]:
     work = work.resolve()
     lock = _read_json(work / "decision_lock.json")
-    if not isinstance(lock, dict) or lock.get("schema") != LOCK_SCHEMA:
-        raise ContractError(f"decision_lock.json.schema 必须是 {LOCK_SCHEMA}")
+    if not isinstance(lock, dict) or lock.get("schema") not in (LEGACY_LOCK_SCHEMA, LOCK_SCHEMA):
+        raise ContractError(f"decision_lock.json.schema 必须是 {LEGACY_LOCK_SCHEMA} 或 {LOCK_SCHEMA}")
     files = lock.get("files")
     if not isinstance(files, dict):
         raise ContractError("decision_lock.json.files 必须是对象")
@@ -2046,7 +2062,7 @@ def verify(work: Path) -> dict[str, Any]:
             raise ContractError(
                 f"决策锁失效: {name} sha256 {expected['sha256'][:12]} -> {actual['sha256'][:12]}"
             )
-    summary = validate_rough_workspace(work)
+    summary = validate_rough_workspace(work, legacy_lock=lock["schema"] == LEGACY_LOCK_SCHEMA)
     review = validate_review_record(_read_json(work / "keep.json"), material_type)
     content_review = summary["content_summary"]["review"]
     cut_review = summary["cut_summary"]["review"]
@@ -2075,6 +2091,96 @@ def verify(work: Path) -> dict[str, Any]:
     return lock
 
 
+def _structure_field_differences(plan: dict, structure: dict, *, legacy_lock: bool = False) -> list[str]:
+    differences = []
+    for field in ("goal", "audience", "main_claim", "selected_hook"):
+        value = plan.get(field)
+        if isinstance(value, str) and value.strip():
+            if structure.get(field) == value:
+                continue
+            # 旧锁冻结时仅对内容计划的三个文案字段去掉了首尾空白。
+            if legacy_lock and field != "selected_hook" and structure.get(field) == value.strip():
+                continue
+        original = json.dumps(plan[field], ensure_ascii=False) if field in plan else "<缺失>"
+        actual = json.dumps(structure[field], ensure_ascii=False) if field in structure else "<缺失>"
+        differences.append(
+            f"{field} 必须为逐字一致的非空字符串：content_plan.json={original}，structure.json={actual}"
+        )
+    return differences
+
+
+def _topic_drop_conflicts(
+    blocks: dict, spans: list[tuple[int, int]], *, legacy_lock: bool = False
+) -> list[str]:
+    # @4 允许在 selected 块内部精删，复验时仍要求 candidate/exclude 全删。
+    intervals = sorted((start, end, pos) for pos, (start, end) in enumerate(spans))
+    for previous, current in zip(intervals, intervals[1:]):
+        if current[0] <= previous[1]:
+            raise ContractError(
+                f"keep.drop[{previous[2]}] 与 keep.drop[{current[2]}] 重叠，"
+                f"词下标 [{current[0]}, {min(previous[1], current[1])}]"
+            )
+    conflicts = []
+    drop_index = 0
+    for block_id, block in blocks.items():
+        start, end = block["start"], block["end"]
+        selected = block["decision"] == "selected"
+        next_word = start
+        while drop_index < len(intervals):
+            left, right, pos = intervals[drop_index]
+            if left > end:
+                break
+            first, last = max(start, left), min(end, right)
+            if selected and not legacy_lock:
+                conflicts.append(
+                    f"selected 块 {block_id} 与 keep.drop[{pos}] 重叠，词下标 [{first}, {last}]（含两端）"
+                )
+            elif not selected and next_word < first:
+                conflicts.append(f"块 {block_id} 未被 keep.drop 覆盖的词下标 [{next_word}, {first - 1}]")
+            next_word = max(next_word, last + 1)
+            if right > end:
+                break
+            drop_index += 1
+        if not selected and next_word <= end:
+            conflicts.append(f"块 {block_id} 未被 keep.drop 覆盖的词下标 [{next_word}, {end}]")
+
+    return conflicts
+
+
+def preflight(work: Path) -> None:
+    """按实际词轴核对主题块与删词覆盖，并检查两份计划的字段和候选引用。"""
+    plan = _read_json(work / "content_plan.json")
+    keep = _read_json(work / "keep.json")
+    structure = _read_json(work / "structure.json")
+    for name, data in (("content_plan", plan), ("keep", keep), ("structure", structure)):
+        if not isinstance(data, dict):
+            raise ContractError(f"{name}.json 必须是对象")
+
+    word_count = len(validate_word_track(_read_json(work / "word_track.json")))
+    blocks = _topic_block_map(plan, word_count)
+    drops = keep.get("drop", [])
+    if not isinstance(drops, list):
+        raise ContractError("keep.drop 必须是数组")
+    spans = [_validate_interval_item("drop", row, pos, word_count) for pos, row in enumerate(drops)]
+    conflicts = _topic_drop_conflicts(blocks, spans)
+    conflicts.extend(_structure_field_differences(plan, structure))
+    if conflicts:
+        raise ContractError("\n".join(conflicts))
+    planned_ids = set(_content_hook_ranges(plan, blocks))
+    selected = plan["selected_hook"]  # 上面已确认两边都是相同的非空字符串。
+    if selected not in planned_ids:
+        conflicts.append(f"content_plan.json.selected_hook={selected!r} 不存在于 content_plan.hook_candidates")
+    p2 = _p2_module()
+    try:
+        candidates = p2._validate_hook_candidates(structure, None, planned_ids)
+        if p2._id_key(selected, "structure.json.selected_hook") not in candidates:
+            conflicts.append(f"structure.json.selected_hook={selected!r} 不存在于 structure.hook_candidates")
+    except p2.StructureError as exc:
+        conflicts.append(str(exc))
+    if conflicts:
+        raise ContractError("\n".join(conflicts))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2082,6 +2188,8 @@ def main() -> int:
     validate_p.add_argument("work", type=Path)
     keep_p = sub.add_parser("validate-keep")
     keep_p.add_argument("work", type=Path)
+    preflight_p = sub.add_parser("preflight", help="在 p2 前只读核对块、删词和结构字段")
+    preflight_p.add_argument("work", type=Path)
     freeze_p = sub.add_parser("freeze")
     freeze_p.add_argument("work", type=Path)
     freeze_p.add_argument("--force", action="store_true")
@@ -2106,6 +2214,9 @@ def main() -> int:
                 f"drop {counts['drop']} / fix {counts['fix']} / "
                 f"retain {counts['retain']} / split_after {counts['split_after']}"
             )
+        elif args.command == "preflight":
+            preflight(args.work)
+            print("✅ 闸口预检通过")
         elif args.command == "freeze":
             lock = freeze(args.work, force=args.force)
             print(

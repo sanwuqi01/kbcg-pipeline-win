@@ -441,6 +441,9 @@ for g in groups:
     segments.append({
         'in': q(a), 'out': q(b),
         'text': ''.join(words[i]['t'] for i in g),
+        # p2b 必须用 _safe_tail 实际收到的锚点和末词，而非字级末尾猜测。
+        # p2 整段深拷贝此证据；下方每次向右合并时同步取右段的末端证据。
+        '_p1_tail': {'last_word_i': real[-1], 'acoustic_end_s': acoustic_tail_cap},
         'words': [{'w': words[i]['t'], 's': words[i]['vs'], 'e': words[i]['ve'],
                    'i': i,
                    # p1a2 已按同一份 keep.fix 对齐；p1 再应用 fix 后必须透传
@@ -492,6 +495,7 @@ for k, s in enumerate(segments):
         _out[-1]['out'] = s['out']
         _out[-1]['text'] += s['text']
         _out[-1]['words'] += s['words']
+        _out[-1]['_p1_tail'] = s['_p1_tail']
     else:
         # 不在这里丢——丢内容是内容决策，只能写进 keep.json（否则闸门 A0 会抓）
         _drop_short.append((s['in'], s['text'], s['words'][0]['i'], s['words'][-1]['i']))
@@ -563,6 +567,7 @@ try:
                     _prev['out_f'] = _s['out_f']
                     _prev['text'] += _s['text']
                     _prev['words'] += _s['words']
+                    _prev['_p1_tail'] = _s['_p1_tail']
                     _nglue += 1
                     continue
         _merged2.append(_s)
@@ -587,6 +592,7 @@ for s in segments:
         merged[-1]['out'] = s['out']
         merged[-1]['text'] += s['text']
         merged[-1]['words'] += s['words']
+        merged[-1]['_p1_tail'] = s['_p1_tail']
         nmerge += 1
     else:
         merged.append(s)
