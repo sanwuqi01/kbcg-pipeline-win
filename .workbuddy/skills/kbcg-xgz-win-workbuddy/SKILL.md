@@ -236,7 +236,7 @@ Windows 下：`ffmpeg`/`ffprobe` 须在 PATH（本机走 scoop shims，任何装
 
 写 `keep.json`：
 
-- `drop`：删除声音；
+- `drop`：删除声音。写理由时用「」引用该闭区间内从首词到末词的完整原文，供 p1 核对下标；
 - `fix`：只修 ASR 文本；
 - `retain`：记录有意保留的口头语、犹豫、强调或自我修正；
 - `split_after`：两侧声音都保留，但明确建立结构边界。
@@ -269,13 +269,19 @@ Windows 下：`ffmpeg`/`ffprobe` 须在 PATH（本机走 scoop shims，任何装
 `char_times`，顺序错了这两处就全废。审计报告 `char_snap_report.json` 逐条记下
 每次位移的起止与谷深，可复核。
 
-`expression_review.json` 必须逐项填写；生成器同时给出 `expression_review.填写示例.json`，示例只说明字段含义，不是当前素材的决定。`micro_candidates` 的词表不产生自动删留；`residual_candidates` 是 VAD 检出的词轴外残声，必须听审为 `filler_drop / breath_noise / restore_text`。`pause_candidates` 是相邻保留词之间的停顿候选：发现门槛只负责提醒，绝不自动下刀；只有听审为 `ineffective_wait + compress` 才压缩，思考、强调、情绪、转折、动作、呼吸或句间功能必须 `retain`。不再使用“超过某个秒数一律删”的全局规则。若是有意义漏字，先修回词轴并重跑对齐与表达审查；不得靠隐藏字幕或自然排除带病进入冻结。表达审查同时绑定 `word_track` 和 `keep` 哈希；任一上下文变化都必须重审，不得按旧下标沿用决定。
+`expression_review.json` 必须逐项填写；生成器同时给出 `expression_review.填写示例.json`，示例只说明字段含义，不是当前素材的决定。`micro_candidates` 的词表不产生自动删留；`residual_candidates` 是 VAD 检出的词轴外残声，必须听审为 `filler_drop / breath_noise / restore_text`。`pause_candidates` 是相邻保留词之间的停顿候选：发现门槛只负责提醒，绝不自动下刀；只有听审为 `ineffective_wait + compress` 才压缩，思考、强调、情绪、转折、动作、呼吸或句间功能必须 `retain`。不再使用“超过某个秒数一律删”的全局规则。若是有意义漏字，先修回词轴并重跑对齐与表达审查；不得靠隐藏字幕或自然排除带病进入冻结。表达审查绑定 `word_track` 和 `keep` 哈希。每个微词的 `in_drop` 按词下标是否在 `keep.drop` 闭区间内生成。区间内预填 `drop + not_applicable`，仍须听审后填功能、理由和 `acoustic_review=heard`。区间外不能裁为 `drop`，裁为 `retain` 的词必须在 `keep.retain` 中。旧版 @2 文件可省略 `in_drop`。
+
+改了 `keep.json` 或词轴后运行 `"%PY%" "%BASE%\脚本\p1c_生成表达审查.py" <工作目录> --force`。微词按 `candidate_id + context_fingerprint` 继承与当前删留区间相容的旧裁决。残声须同时匹配 `residual_id`、VAD 块号、起止时间、时长和下一词的下标与文本。任一字段缺失或变化，该项回到 `pending`。补听待审项后运行 `--check`。
 
 ### 3. 重排结构
 
-按 `content_plan.json` 把完整语义段写入 `structure.json`，再运行：
+内容计划的候选用唯一的非空字符串 `candidate_id` 命名，用 `block_ids` 引用一个或多个已选主题块。写 `structure.json` 时，按这些块的词下标找到完整源段，按播放顺序填写 `segment_ids`。每个新格式候选（含未选中项）的 `candidate_id` 都必须与内容计划中某个 ID 逐字相同。结构候选必填 `strength_reason` 和 `open_loop_reason`，`hook_type` 可选。两份文件禁止混填块引用和段引用。旧结构可单用 `segment_id` 引用一个源段，省略 `candidate_id` 时以源段 ID 为候选 ID。
+
+写完结构后执行只读预检。它按 `word_track.json.words` 的实际长度核对主题块全覆盖，要求 `selected` 与 `keep.drop` 的闭区间互斥、`candidate / exclude` 全部删除，并逐字比较 `goal / audience / main_claim / selected_hook`（含空白）。工作台在 p2 前自动预检。即使已有粗剪，`p1q` 和每次新冻结（含 `freeze --force`）也会重新检查。新锁为 `decision_lock@5`。`verify` 先核对文件哈希，已有 `@4` 锁按旧契约复验。
 
 ```bat
+"%PY%" -B "%BASE%\脚本\decision_contract.py" preflight <工作目录>
+if errorlevel 1 exit /b 1
 "%PY%" "%BASE%\脚本\p2_结构编排.py" <工作目录>
 ```
 
@@ -287,7 +293,7 @@ Windows 下：`ffmpeg`/`ffprobe` 须在 PATH（本机走 scoop shims，任何装
 "%PY%" "%BASE%\脚本\p2b_生成切口清单.py" <工作目录>
 ```
 
-先逐段播放词头/气口与韵尾/衰减，在 `cut_review.json.segments` 核对实测的段头预卷和段尾释放余量；低于默认目标时必须记录前后被删声音、紧邻发音或素材边界这一安全上界。
+先逐段播放词头、气口和韵尾，在 `cut_review.json.segments` 核对实测余量。段头不足 2 帧或段尾不足 11 帧时，p2b 在对应的 `head_margin_exception` 或 `tail_margin_exception` 预填草案。段尾取下一源词起点、下一 VAD 人声块起点及素材尾中已知的最早帧，注明受限来源。新段沿用 p1 建段时的声学尾和实际末词，合并后取右端证据。旧粗剪缺少该记录时，按字级时码估算，并核对当前切点及之后的 VAD 起点。听审后用确认的安全上界替换草案，填写完整性、实际听感、署名和带时区的时间，再将 `review.status` 从 `pending` 改为 `reviewed`。新审和新冻结拦截去掉开头空白后仍以自动草案标记开头的说明。
 再逐个连续播放真实删接、重排和显式分段切口，确认没有吸住、弹断、吞字、跳气口、删词残留或语义突变。每项必须有真实备注，不能批量假填。随后只运行统一 F1 入口。它会先校验表达候选，再独立重跑全片 VAD，最后执行决策一致性和冻结：
 
 ```bat

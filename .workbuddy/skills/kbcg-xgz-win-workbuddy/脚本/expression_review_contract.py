@@ -204,6 +204,14 @@ def build_review(
     words = track.get("words")
     if not isinstance(words, list) or not words:
         raise ExpressionReviewError("word_track.words 必须是非空数组")
+    dropped = _drop_mask(keep, len(words))
+    micro_candidates = discover_micro_candidates(words)
+    for row in micro_candidates:
+        in_drop = dropped[row["word_index"]]
+        row["in_drop"] = in_drop
+        if in_drop:
+            row["decision"] = "drop"
+            row["caption_action"] = "not_applicable"
     return {
         "schema": SCHEMA,
         "word_track_sha256": sha256(track_path),
@@ -211,7 +219,7 @@ def build_review(
         "candidate_policy": (
             "词表只发现候选，不决定删留；必须听原音并按句法、命题、情绪和上下文逐项裁决"
         ),
-        "micro_candidates": discover_micro_candidates(words),
+        "micro_candidates": micro_candidates,
         "residual_candidates": discover_residual_candidates(track),
         "pause_candidates": discover_pause_candidates(words, keep),
     }
@@ -244,6 +252,7 @@ def validate_review(
     track_path: Path,
     track: dict[str, Any],
     keep: dict[str, Any],
+    legacy_lock: bool = False,
 ) -> dict[str, int]:
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise ExpressionReviewError(f"expression_review.schema 必须是 {SCHEMA}")
@@ -282,6 +291,12 @@ def validate_review(
         if not isinstance(actual.get("reason"), str) or not actual["reason"].strip():
             raise ExpressionReviewError(f"{label}.reason 不得为空")
         word_index = expected["word_index"]
+        in_drop = word_index in drop_words
+        # 兼容旧版 @2 审查文件：没有 in_drop 时仍以 keep.drop 为真值。
+        if not legacy_lock and "in_drop" in actual and actual["in_drop"] is not in_drop:
+            raise ExpressionReviewError(f"{label}.in_drop 与 keep.drop 不一致")
+        if in_drop and decision != "drop":
+            raise ExpressionReviewError(f"{label} 已被 keep.drop 删除，decision 必须是 drop")
         if decision == "drop" and word_index not in drop_words:
             raise ExpressionReviewError(f"{label} 决定 drop，但 keep.drop 没有覆盖词 {word_index}")
         if decision == "retain" and word_index not in retain_words:

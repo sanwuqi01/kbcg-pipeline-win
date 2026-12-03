@@ -17,6 +17,7 @@ from pathlib import Path
 
 from expression_review_contract import (
     ExpressionReviewError,
+    _span_rows,
     build_review,
     validate_review,
 )
@@ -41,10 +42,11 @@ def atomic_json(path: Path, data) -> None:
             os.unlink(tmp)
 
 
-def merge_decisions(old, new):
-    """仅在候选 ID+上下文指纹都一致时继承裁决，防止旧判断粘到新词轴。"""
+def merge_decisions(old, new, keep):
+    """仅在候选 ID 与完整上下文一致时继承裁决。"""
     if not isinstance(old, dict):
         return new
+    retain_spans = _span_rows(keep, "retain")
     decision_fields = {
         "micro_candidates": ("decision", "function", "caption_action", "reason", "acoustic_review"),
         "residual_candidates": ("decision", "recognized_text", "reason", "acoustic_review"),
@@ -55,6 +57,10 @@ def merge_decisions(old, new):
         "residual_candidates": "residual_id",
         "pause_candidates": "candidate_id",
     }
+    residual_context_fields = (
+        "residual_id", "block_index", "start", "end", "duration",
+        "next_word_index", "next_word_text",
+    )
     for group, fields in decision_fields.items():
         id_field = id_fields[group]
         old_by_id = {
@@ -68,33 +74,54 @@ def merge_decisions(old, new):
                 continue
             if row.get("context_fingerprint") != previous.get("context_fingerprint"):
                 continue
+            if group == "residual_candidates" and any(
+                field not in row or field not in previous or row[field] != previous[field]
+                for field in residual_context_fields
+            ):
+                continue
+            if group == "micro_candidates":
+                # keep.drop 改动不会改变词轴候选指纹；删留方向变了就不能沿用旧裁决。
+                prior_decision = previous.get("decision")
+                compatible = (
+                    (prior_decision == "drop" and row["in_drop"])
+                    or (prior_decision == "retain" and not row["in_drop"]
+                        and any(start <= row["word_index"] <= end for start, end in retain_spans))
+                    or (prior_decision in ("not_micro", "pending") and not row["in_drop"]
+                        and previous.get("in_drop") is not True)
+                )
+                if not compatible:
+                    continue
             for field in fields:
+                if group == "micro_candidates" and row["in_drop"] and field == "caption_action":
+                    continue  # 已删声音的字幕动作由新骨架固定为 not_applicable。
                 if field in previous:
                     row[field] = previous[field]
     return new
 
 
 def write_example(path: Path, data) -> None:
+    micro_sample = data["micro_candidates"][0] if data["micro_candidates"] else {
+        "candidate_id": "M000000",
+        "candidate_type": "micro_term",
+        "word_index": 0,
+        "text": "呢",
+        "context_before": "为什么这么做",
+        "context_after": "接下来解释",
+        "in_drop": False,
+    }
+    sample_dropped = micro_sample["in_drop"]
     example = {
         "schema": data["schema"],
         "candidate_policy": data["candidate_policy"],
         "micro_candidate_example": {
-            **(
-                data["micro_candidates"][0]
-                if data["micro_candidates"]
-                else {
-                    "candidate_id": "M000000",
-                    "candidate_type": "micro_term",
-                    "word_index": 0,
-                    "text": "呢",
-                    "context_before": "为什么这么做",
-                    "context_after": "接下来解释",
-                }
+            **micro_sample,
+            "decision": "drop" if sample_dropped else "retain",
+            "function": "pure_filler" if sample_dropped else "question_rhythm",
+            "caption_action": "not_applicable" if sample_dropped else "show",
+            "reason": (
+                "听审为无语义填充，删除后句意完整"
+                if sample_dropped else "承担设问收束，删除会让句子和语气不完整"
             ),
-            "decision": "retain",
-            "function": "question_rhythm",
-            "caption_action": "show",
-            "reason": "承担设问收束，删除会让句子和语气不完整",
             "acoustic_review": "heard",
         },
         "residual_candidate_example": {
@@ -167,7 +194,7 @@ def main() -> int:
         keep_path = work / "keep.json"
         data = build_review(track_path, track, keep_path, keep)
         if output.exists() and args.force:
-            data = merge_decisions(load_json(output), data)
+            data = merge_decisions(load_json(output), data, keep)
         atomic_json(output, data)
         write_example(work / "expression_review.填写示例.json", data)
         print(f"✅ 已生成 {output}")

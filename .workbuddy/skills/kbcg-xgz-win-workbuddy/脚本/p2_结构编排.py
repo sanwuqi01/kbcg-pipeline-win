@@ -3,9 +3,10 @@
 """
 工序② 粗剪结构编排（确定性校验 + 整段重排）
 
-用法：p2_结构编排.py <工作目录>
+用法：p2_结构编排.py <工作目录> [--check-plan]
 输入：segments.json（p1 产出的全部保留段）
       structure.json（AI 做的结构决策）
+      content_plan.json（segment_ids 格式候选的 ID 与主题块）
 输出：rough_segments.json
 
 本层只做三件事：
@@ -154,24 +155,13 @@ def _reject_mutation_fields(item: dict[str, Any], label: str) -> None:
         )
 
 
-def _validate_structure(
-    raw: Any,
-    source_index: dict[tuple[str, Any], int],
-) -> tuple[
-    dict[str, str],
-    Any,
-    list[Any],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-]:
-    if not isinstance(raw, dict):
-        raise StructureError("structure.json 顶层必须是对象")
-
-    context = {
-        key: _nonempty_text(raw.get(key), f"structure.json.{key}")
-        for key in ("goal", "audience", "main_claim")
-    }
-
+def _validate_hook_candidates(
+    raw: dict,
+    source_index: dict | None,
+    planned_ids: set[str],
+    *,
+    legacy_lock: bool = False,
+) -> dict:
     candidates = raw.get("hook_candidates")
     if not isinstance(candidates, list) or not candidates:
         raise StructureError("structure.json.hook_candidates 必须是非空数组")
@@ -184,6 +174,11 @@ def _validate_structure(
 
         has_new_ids = "segment_ids" in candidate
         has_old_id = "segment_id" in candidate
+        if "block_ids" in candidate and (not legacy_lock or not (has_new_ids or has_old_id)):
+            raise StructureError(
+                f"structure.json.{label}.block_ids 只用于 content_plan；"
+                "请将主题块映射为源段后填写 segment_ids（旧格式 segment_id）"
+            )
         if has_new_ids and has_old_id:
             raise StructureError(f"{label} 不得同时使用 segment_ids 和旧字段 segment_id")
         if has_new_ids:
@@ -193,6 +188,12 @@ def _validate_structure(
             if "candidate_id" not in candidate:
                 raise StructureError(f"{label} 使用 segment_ids 时必须提供 candidate_id")
             candidate_id = candidate["candidate_id"]
+            if not legacy_lock:
+                _nonempty_text(candidate_id, f"{label}.candidate_id")
+                if candidate_id not in planned_ids:
+                    raise StructureError(
+                        f"{label}.candidate_id={candidate_id!r} 未登记在 content_plan.hook_candidates"
+                    )
         elif has_old_id:
             # 旧格式兼容：单段 segment_id 同时充当候选 ID。
             segment_ids = [candidate["segment_id"]]
@@ -209,7 +210,7 @@ def _validate_structure(
         for segment_order, segment_id in enumerate(segment_ids):
             segment_label = f"{label}.segment_ids[{segment_order}]"
             segment_key = _id_key(segment_id, segment_label)
-            if segment_key not in source_index:
+            if source_index is not None and segment_key not in source_index:
                 raise StructureError(f"{segment_label} 引用不存在的段 {segment_id!r}")
             if segment_key in seen_segment_keys:
                 raise StructureError(f"{label}.segment_ids 重复引用段 {segment_id!r}")
@@ -225,6 +226,34 @@ def _validate_structure(
         _nonempty_text(candidate.get("open_loop_reason"), f"{label}.open_loop_reason")
         if "hook_type" in candidate:
             _nonempty_text(candidate["hook_type"], f"{label}.hook_type")
+
+    return candidates_by_id
+
+
+def _validate_structure(
+    raw: Any,
+    source_index: dict[tuple[str, Any], int],
+    planned_ids: set[str],
+    *,
+    legacy_lock: bool = False,
+) -> tuple[
+    dict[str, str],
+    Any,
+    list[Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    if not isinstance(raw, dict):
+        raise StructureError("structure.json 顶层必须是对象")
+
+    context = {
+        key: _nonempty_text(raw.get(key), f"structure.json.{key}")
+        for key in ("goal", "audience", "main_claim")
+    }
+
+    candidates_by_id = _validate_hook_candidates(
+        raw, source_index, planned_ids, legacy_lock=legacy_lock
+    )
 
     if "selected_hook" not in raw:
         raise StructureError("structure.json 缺 selected_hook")
@@ -533,8 +562,20 @@ def run(workdir: Path) -> Path:
     segments_raw = _load_json(workdir / "segments.json")
     structure_raw = _load_json(workdir / "structure.json")
     segments, source_index = _validate_segments(segments_raw)
+    plan_path = workdir / "content_plan.json"
+    planned_ids = set()
+    if plan_path.is_file():
+        from decision_contract import ContractError, _content_hook_ranges, _topic_block_map
+
+        plan = _load_json(plan_path)
+        if not isinstance(plan, dict):
+            raise StructureError("content_plan.json 必须是对象")
+        try:
+            planned_ids = set(_content_hook_ranges(plan, _topic_block_map(plan)))
+        except ContractError as exc:
+            raise StructureError(str(exc)) from exc
     _context, selected_hook, hook_segment_ids, sequence, repeat_groups = _validate_structure(
-        structure_raw, source_index
+        structure_raw, source_index, planned_ids
     )
     output = compile_rough_segments(
         segments,
@@ -554,8 +595,17 @@ def main(argv: list[str] | None = None) -> int:
         description="校验 structure.json 并将 segments.json 按完整语义段重排"
     )
     parser.add_argument("工作目录", type=Path)
+    parser.add_argument("--check-plan", action="store_true", help="先执行只读跨文件预检，通过后才写粗剪段")
     args = parser.parse_args(argv)
     workdir: Path = getattr(args, "工作目录")
+    if args.check_plan:
+        sys.dont_write_bytecode = True
+        from decision_contract import ContractError, preflight
+        try:
+            preflight(workdir)
+        except ContractError as exc:
+            print(f"⛔ p2 闸口预检失败：{exc}", file=sys.stderr)
+            return 1
     try:
         output_path = run(workdir)
     except (OSError, StructureError) as exc:

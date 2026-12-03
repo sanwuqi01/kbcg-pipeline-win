@@ -525,7 +525,7 @@ def _hint_expr(work: Path) -> str:
         "        （compress 必须 function=ineffective_wait；思考/强调/换气/句间气口一律 retain）\n"
         "      每一项都要听原音后填 decision / function / caption_action / reason / acoustic_review\n"
         "      若候选刚被自动重建过（字缝吸附改了字轴会触发），上下文没变的裁决已继承，\n"
-        "        只需把 decision=pending 的项重新听审补齐\n"
+        "        检查所有待听审项，包括已预填 drop 但 acoustic_review=pending 的微词\n"
         f"      样例：{tpl('expression_review.样例.json')}"
     )
 
@@ -535,7 +535,8 @@ def _hint_structure(work: Path) -> str:
         f"写 {work / 'structure.json'}\n"
         "      字段：goal / audience / main_claim / hook_candidates / selected_hook /\n"
         "            intentional_repeats / sequence（按最终播放顺序列全部段）\n"
-        "      ⚠ 前三项与 selected_hook 必须与 content_plan.json **逐字一致**，否则冻结会失败\n"
+        "      每个新候选沿用内容计划的 candidate_id，用 segment_ids 引用完整源段\n"
+        "      goal / audience / main_claim / selected_hook 与内容计划逐字一致\n"
         f"      样例：{tpl('structure.样例.json')}"
     )
 
@@ -566,9 +567,9 @@ def _hint_cut(work: Path) -> str:
     return (
         f"逐段、逐切口听审 {work / 'cut_review.json'}{counts}{stale_note}\n"
         "      segments[]：填 head_complete / tail_complete / head_note / tail_note，\n"
-        "        低于目标帧数（头 2 帧 / 尾 11 帧）必须在 *_margin_exception 写安全上界\n"
+        "        低于目标帧数（头 2 帧 / 尾 11 帧）时，听审并用确认的安全上界替换 *_margin_exception 草案\n"
         "      cuts[]：填 no_deleted_audio / semantic_natural / joined_playback_checked / joined_note\n"
-        "      review.status 从 pending 改成已审状态（不改它就视为没审）\n"
+        "      听审后填写署名及带时区时间，Agent 填 review.status=reviewed\n"
         f"      样例：{tpl('cut_review.样例.json')}"
     )
 
@@ -789,7 +790,7 @@ def build_stages() -> list[Stage]:
             cmd=lambda w: [PY, SCRIPTS / "p1a3_字缝吸附.py", w],
         ),
         # 候选表过期（字缝吸附改了字轴 / keep 改过）时判为未完成，带 --force 重跑：
-        # p1c 会按「候选 ID + 上下文指纹」合并继承旧裁决，指纹没变的判断不会丢。
+        # p1c 按 ID 与上下文继承旧裁决；残声还核对 VAD 区间和下一词。
         Stage(
             "p1c", "生成表达审查候选",
             done=_expr_candidates_fresh,
@@ -820,8 +821,9 @@ def build_stages() -> list[Stage]:
             "p2", "结构重排 rough_segments.json",
             done=lambda w: _up_to_date(
                 w / "rough_segments.json", w / "segments.json", w / "structure.json",
+                w / "content_plan.json", w / "keep.json",
             ),
-            cmd=lambda w: [PY, SCRIPTS / "p2_结构编排.py", w],
+            cmd=lambda w: [PY, SCRIPTS / "p2_结构编排.py", w, "--check-plan"],
         ),
         Stage(
             "p2b", "生成切口清单",
@@ -1068,7 +1070,18 @@ def find_episode(token: str) -> Path:
 def stage_state(work: Path) -> tuple[int, int, Stage | None]:
     """返回 (已完成阶段数, 总阶段数, 第一个未完成的阶段)。"""
     stages = build_stages()
-    for idx, stg in enumerate(stages):
+    start = 0
+    if (work / "decision_lock.json").is_file():
+        # 冻结后的粗剪由 verify 按锁版本和哈希复验，包括表达审查与精确投影。
+        start = next(idx for idx, stage in enumerate(stages) if stage.key == "f1")
+        verify = [PY, SCRIPTS / "decision_contract.py", "verify", work]
+        stages[start] = Stage(
+            "verify", "复验已冻结的粗剪决策锁",
+            done=lambda w: probe(verify) == 0,
+            gate=True, hint=lambda w: call(verify, capture=True)[1].strip(),
+        )
+    for idx in range(start, len(stages)):
+        stg = stages[idx]
         try:
             if stg.done(work):
                 continue
@@ -1080,18 +1093,9 @@ def stage_state(work: Path) -> tuple[int, int, Stage | None]:
 
 def advance(work: Path, *, dry: bool = False) -> tuple[bool, str]:
     """一路推进到卡住或完成。返回 (是否全部完成, 说明)。"""
-    stages = build_stages()
     log_path = LOGROOT / f"{work.name}.log"
     while True:
-        current = None
-        for stg in stages:
-            try:
-                finished = stg.done(work)
-            except Exception:  # noqa: BLE001
-                finished = False
-            if not finished:
-                current = stg
-                break
+        _, _, current = stage_state(work)
         if current is None:
             return True, "全部环节已完成"
 
