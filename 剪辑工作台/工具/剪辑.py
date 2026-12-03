@@ -586,6 +586,8 @@ def _hint_cards(work: Path) -> str:
         pass
     return (
         f"写 {work / 'cards.json'}\n"
+        f'      可先运行 "{PY}" "{SCRIPTS / "p3a_断卡草案.py"}" "{work}" 生成 cards.待复核草案.json。\n'
+        "      逐段复核意群、挑选关键词后，将确认的段键映射写入正式文件。\n"
         "      结构：{ 段键: [ [卡文本, 关键词], ... ], ... }，段键必须与 rough_segments 完全一致"
         + (f"\n      本片段键形如：{keys} …" if keys else "") +
         "\n      竖版每张卡 ≤ 10 全角字宽；不得在多字词或英文 token 内部切卡；\n"

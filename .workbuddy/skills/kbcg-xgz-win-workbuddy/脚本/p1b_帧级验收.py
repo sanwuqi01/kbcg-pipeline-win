@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np, torch
 
 import decision_contract
+from caption_boundary_contract import CaptionBoundaryError, caption_aspect, max_chars_for_aspect
 from expression_review_contract import (
     ExpressionReviewError,
     validate_review as validate_expression_review,
@@ -58,7 +59,6 @@ B7_GUIDE = ('段长超出常见范围。不要为了压到阈值以下制造无�
             '应在语义节拍/自然停顿/真正删除内容处切；找不到合理切点时回到内容层重新取舍。')
 MTYPE_NOTE = ''
 MTYPE = cfg.get('material_type') or '口播'
-CHAR_CAP   = {'landscape': 13.0, 'portrait': 10.0}   # 单行字宽上限（B6；与 p3 的 PROFILES 同值）
 
 
 def clen(s):
@@ -156,10 +156,7 @@ for t_ in ts_all:
         VB[-1] = (VB[-1][0], max(VB[-1][1], b_)); continue
     VB.append((a_, b_))
 
-VSPAN = []
-ASPECT = 'landscape'                    # B6 用：横 13 字 / 竖 10 字，真相源是 p1a 写的 word_track.json
 VSPAN = _wt_.get('voiced_spans', [])
-ASPECT = _wt_.get('aspect', 'landscape')
 
 fails, warns = [], []
 _contract = {}
@@ -616,7 +613,11 @@ if CHECK_CAPS:
     #   却一路过了 p1b 全绿 + p4f DTD 终检 + 交付。他 8 份纯剪终版的卡最宽只有 13 字。
     # 判据用【显示文本 text】而不是 align（对齐原文）：观众看见的是 text，
     #   折不折行、读不读得完都由它决定；v1 已禁止跨段借字与 display 删字旁路。
-    _cap = CHAR_CAP.get(ASPECT, CHAR_CAP['landscape'])
+    try:
+        aspect, _ = caption_aspect(_wt_, cfg)
+    except CaptionBoundaryError as exc:
+        sys.exit(f'⛔ p1b B6: {exc}')
+    _cap = max_chars_for_aspect(aspect)
     _wide, _fast = [], []
     for c in cards:
         _w = clen(c['text'])
@@ -626,7 +627,7 @@ if CHECK_CAPS:
         if _d > 0 and _w / _d > MAX_CPS:
             _fast.append((c, _w, _w / _d))
     if _wide:
-        fails.append(f'B6 字宽超限 {len(_wide)}/{len(cards)} 张（{ASPECT} 单行上限 {_cap:.0f} 字，'
+        fails.append(f'B6 字宽超限 {len(_wide)}/{len(cards)} 张（{aspect} 单行上限 {_cap:.0f} 字，'
                      f'超了必折行——作者的硬规范是「横版普通字幕只能一行」）')
         for c, _w in sorted(_wide, key=lambda x: -x[1])[:6]:
             fails.append(f'   └ 卡@{c["sf"]/60:.2f}s 宽 {_w:.1f} 字（超 {_w-_cap:.1f}，'

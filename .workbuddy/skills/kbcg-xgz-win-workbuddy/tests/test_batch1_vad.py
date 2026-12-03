@@ -15,7 +15,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "脚本" / "p1a2_对齐词轴.py"
 
 
 class PostVadEndpointTest(unittest.TestCase):
-    def run_case(self, blocks, words, drop, aligned_start, aligned_end, windows_import=False):
+    def run_case(self, blocks, words, drop, aligned_start, aligned_end, windows_import=False,
+                 disable_auto_anchor=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
             wav = work / "_vad16k.wav"
@@ -58,8 +59,11 @@ class PostVadEndpointTest(unittest.TestCase):
                     "import sys, _fake_aligner\n"
                     "sys.modules['aligner_win'] = _fake_aligner\n", encoding="utf-8",
                 )
+            cmd = [sys.executable, str(SCRIPT), str(work)]
+            if disable_auto_anchor:
+                cmd.append("--no-auto-anchor")
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), str(work)], capture_output=True,
+                cmd, capture_output=True,
                 text=True, encoding="utf-8", env=dict(os.environ, PYTHONPATH=str(work), PYTHONUTF8="1"),
             )
             self.assertNotEqual(result.returncode, 0)
@@ -69,7 +73,8 @@ class PostVadEndpointTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("numpy"), "p1a2 解码 WAV 需要 numpy")
     def test_head_clamped_out_of_silence(self):
-        line = self.run_case([[0, 0.1], [1, 2]], [("好", 0.2, 2)], [], 0, 1.8)
+        line = self.run_case([[0, 0.1], [1, 2]], [("好", 0.2, 2)], [], 0, 1.8,
+                             disable_auto_anchor=True)
         for field in ("AssertionError", "VAD 钳制后端点偏移过大", "0.65s",
                       "词[0]「好」", "whisper ws 0.200", "0.100–1.000 静音区",
                       "距下一 VAD 块起点 +0.800s", "钳制后 [1.000, 2.000]",
@@ -80,7 +85,7 @@ class PostVadEndpointTest(unittest.TestCase):
     def test_head_evidence_on_windows_import_branch(self):
         line = self.run_case([[0, 0.1], [1, 2]],
                              [("好", 0, 0.1), ("好", 0.2, 2)], [[0, 0]], 0, 1.8,
-                             windows_import=True)
+                             windows_import=True, disable_auto_anchor=True)
         for field in ("词[1]「好」", "旧/新词长 1.800/1.000s",
                       "任务边界外已删 前词[0-0]「好」[0.000, 0.100]",
                       "近重复词 词[0]「好」[0.000, 0.100](drop)"):

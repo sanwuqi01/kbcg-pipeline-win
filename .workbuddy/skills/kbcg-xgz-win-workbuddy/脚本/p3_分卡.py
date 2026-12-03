@@ -11,10 +11,12 @@
 用字符级时码生成 captions_plan.json，并处理显式 bridge_to_next 字幕桥接。
 生产交付禁止绕过 rough_segments.json。
 """
-import json, sys, os, re
+import json, sys, os
 
 from caption_boundary_contract import (
+    ACOUSTIC_CH_RE,
     CaptionBoundaryError,
+    caption_aspect,
     clen,
     max_chars_for_aspect,
     load_workspace_terms,
@@ -56,7 +58,12 @@ elif os.environ.get('ALLOW_SOURCE_SEGMENTS_FALLBACK') == '1':
 else:
     sys.exit('⛔ p3: 生产锁定模式缺 rough_segments.json；必须先跑 p2_结构编排.py')
 track = json.load(open(f'{WORK}/word_track.json'))
-ar = track.get('aspect', 'landscape')
+with open(f'{WORK}/config.json', encoding='utf-8') as config_file:
+    config = json.load(config_file)
+try:
+    ar, _ = caption_aspect(track, config)
+except CaptionBoundaryError as exc:
+    sys.exit(f'⛔ p3: {exc}')
 P = PROFILES.get(ar, PROFILES['landscape'])
 MAX_CHARS = max_chars_for_aspect(ar)
 VOICE_SPANS = track.get('voiced_spans') or []
@@ -223,7 +230,6 @@ total_f = cur_f
 normal, highlight = [], []
 n_char_boundaries = 0
 track_words = track.get('words') or []
-_KEEP_CH = re.compile(r'[0-9A-Za-z㐀-䶿一-鿿぀-ヿ]')
 
 
 def _char_boundary_time(seg, boundary, allow_vad_late_clamp=True):
@@ -242,7 +248,7 @@ def _char_boundary_time(seg, boundary, allow_vad_late_clamp=True):
             rows = tw.get('char_times')
             align_text = tw.get('align_text')
         raw = sw.get('w', '')
-        expected = ''.join(ch for ch in raw if _KEEP_CH.fullmatch(ch))
+        expected = ''.join(ch for ch in raw if ACOUSTIC_CH_RE.fullmatch(ch))
         if rows is None or align_text != expected or tw.get('align_text') != expected \
            or tw.get('char_times') != rows or ''.join(r.get('c', '') for r in rows) != expected:
             sys.exit(
@@ -251,7 +257,7 @@ def _char_boundary_time(seg, boundary, allow_vad_late_clamp=True):
             )
         ri = 0
         for off, ch in enumerate(raw):
-            if _KEEP_CH.fullmatch(ch):
+            if ACOUSTIC_CH_RE.fullmatch(ch):
                 acoustic.append((cursor + off, rows[ri]))
                 ri += 1
         cursor += len(raw)
@@ -414,7 +420,7 @@ US = lambda f: round(f * 1_000_000 / FPS)
 plan = {'fps': FPS, 'total_f': total_f, 'total_us': US(total_f),
         'aspect': ar,
         'segments_source': SEGMENTS_SOURCE,
-        'title': (json.load(open(f'{WORK}/config.json')).get('top_title') or ''),
+        'title': (config.get('top_title') or ''),
         'bridges': bridges,
         'normal': [{**c, 'start_us': US(c['sf']), 'end_us': US(c['ef'])} for c in normal],
         'highlight': [{**c, 'start_us': US(c['sf']), 'end_us': US(c['ef'])} for c in highlight],

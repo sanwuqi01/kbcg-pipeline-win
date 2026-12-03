@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Iterable
 
 
-ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[ ._+&/-][A-Za-z0-9]+)*")
+ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[ ._+&/-][A-Za-z0-9]+)*(?:\++|#)?")
+ACOUSTIC_CH_RE = re.compile(r"[0-9A-Za-z㐀-䶿一-鿿぀-ヿ]")
 _DISCOURSE_OK_ADJACENT_RE = re.compile(
     r"^(?:AI|IP|UI|PR|HR|IT|PC|APP|PPT|PDF|VIP|KPI|ROI|SOP)(?:OK)$"
     r"|^(?:OK)(?:AI|IP|UI|PR|HR|IT|PC|APP|PPT|PDF|VIP|KPI|ROI|SOP)$",
@@ -77,7 +78,7 @@ MAX_CHARS_BY_ASPECT: dict[str, float] = {"portrait": 10.0, "landscape": 13.0}
 
 
 def max_chars_for_aspect(aspect: str) -> float:
-    """按词轴画幅取单行字宽上限；未知画幅沿用横版兼容口径。"""
+    """按字幕画幅取单行字宽上限；未知画幅沿用横版兼容口径。"""
     return MAX_CHARS_BY_ASPECT.get(aspect, MAX_CHARS_BY_ASPECT["landscape"])
 
 # 多卡段中唯一允许独立成卡的单字（独立确认拍点、感叹词、拟声拍点、序数拍点）。
@@ -101,6 +102,26 @@ _NUMERAL_HEAD_RE = re.compile(r"^[一二三四五六七八九十百千万两\d]"
 
 class CaptionBoundaryError(ValueError):
     """字幕卡边界破坏不可拆单元或产生碎卡/悬空助词。"""
+
+
+def caption_aspect(track: dict, config: dict) -> tuple[str, str]:
+    """P0 的 width/height 已含旋转；旧配置缺显示尺寸时才使用词轴画幅。"""
+    media = config.get("media")
+    video = media.get("video") if isinstance(media, dict) else None
+    if isinstance(video, dict) and ("width" in video or "height" in video):
+        try:
+            width, height = int(video["width"]), int(video["height"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise CaptionBoundaryError("config.json.media.video 画幅尺寸非法") from exc
+        if width <= 0 or height <= 0:
+            raise CaptionBoundaryError("config.json.media.video 画幅尺寸非法")
+        return ("portrait" if height > width else "landscape"), "config.json.media.video"
+    aspect = track.get("aspect")
+    if aspect is None:
+        return "landscape", "legacy_default_landscape"
+    if aspect not in ("portrait", "landscape"):
+        raise CaptionBoundaryError("word_track.json.aspect 必须是 portrait 或 landscape")
+    return aspect, "word_track.json.aspect"
 
 
 def load_workspace_terms(work: str | Path | None) -> tuple[str, ...]:

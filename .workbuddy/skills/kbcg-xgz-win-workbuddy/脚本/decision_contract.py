@@ -38,7 +38,9 @@ from expression_review_contract import (
     validate_review as validate_expression_review,
 )
 from caption_boundary_contract import (
+    ACOUSTIC_CH_RE,
     CaptionBoundaryError,
+    caption_aspect,
     max_chars_for_aspect,
     load_workspace_terms,
     resolve_bridge_exemptions,
@@ -67,7 +69,6 @@ BASE_LOCKED_FILES = (
 )
 INTERVIEW_TYPE = "single_subject_interview"
 KEY_RE = re.compile(r"^L\d{2,}\.\d+(?:@\d+)?$")
-ACOUSTIC_CH_RE = re.compile(r"[0-9A-Za-z㐀-䶿一-鿿぀-ヿ]")
 MATERIAL_TYPES = {"single_speaker", INTERVIEW_TYPE, "multi_speaker", "unknown"}
 CONTENT_DECISIONS = {"selected", "candidate", "exclude"}
 CUT_REVIEW_SCHEMA = "kbcg-xgz/cut_review@2"
@@ -1982,15 +1983,15 @@ def validate_workspace(work: Path) -> dict[str, Any]:
     summary = validate_rough_workspace(work)
     cards = _read_json(work / "cards.json")
     track = _read_json(work / "word_track.json")
-    aspect = track.get("aspect", "landscape")
-    max_chars = max_chars_for_aspect(aspect)
+    config = _read_json(work / "config.json")
     try:
+        aspect, _ = caption_aspect(track, config)
         extra_terms = load_workspace_terms(work)
     except CaptionBoundaryError as exc:
         raise ContractError(str(exc)) from exc
     card_count = validate_cards(
         cards, summary["_rough_contract"], extra_terms=extra_terms,
-        max_chars=max_chars,
+        max_chars=max_chars_for_aspect(aspect),
     )
     return {
         **{key: value for key, value in summary.items() if not key.startswith("_")},
