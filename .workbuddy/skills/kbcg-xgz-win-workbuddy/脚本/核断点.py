@@ -27,6 +27,7 @@ from pathlib import Path
 from caption_boundary_contract import (
     CaptionBoundaryError,
     HARD_PROTECTED_TERMS,
+    caption_aspect,
     max_chars_for_aspect,
     STANDALONE_SINGLE_CHAR_CARDS,
     protected_term_spans,
@@ -103,7 +104,9 @@ def main() -> int:
     cards = load_cards(work)
     track_path = work / "word_track.json"
     track = json.loads(track_path.read_text(encoding="utf-8")) if track_path.is_file() else {}
-    aspect = track.get("aspect", "landscape")
+    config_path = work / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    aspect, _ = caption_aspect(track, config)
     max_chars = max_chars_for_aspect(aspect)
     rough_rows = load_rough_rows(work)
     seg_by_key: dict[str, dict] = {}

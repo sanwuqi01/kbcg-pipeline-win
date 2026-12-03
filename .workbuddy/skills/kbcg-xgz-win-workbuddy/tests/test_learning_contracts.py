@@ -565,8 +565,11 @@ class CaptionBoundaryTests(unittest.TestCase):
         contract = {"segments": [
             {"key": key, "text": value, "word_texts": list(value)} for key, value in texts.items()
         ]}
-        for aspect, rejected in (("portrait", True), ("landscape", False)):
-            with self.subTest(aspect=aspect), tempfile.TemporaryDirectory() as temp:
+        rotated_video = {"width": 1080, "height": 1920, "rotation": 90,
+                         "encoded_width": 1920, "encoded_height": 1080}
+        for aspect, video, rejected in (("portrait", {}, True), ("landscape", {}, False),
+                                        ("landscape", rotated_video, True)):
+            with self.subTest(aspect=aspect, video=video), tempfile.TemporaryDirectory() as temp:
                 work = Path(temp)
                 words = []
                 rough = []
@@ -584,7 +587,8 @@ class CaptionBoundaryTests(unittest.TestCase):
                                   "in_f": si * 72, "out_f": (si + 1) * 72,
                                   "text": value, "words": segment_words,
                                   "_rough_structure": {"playback_key": key}})
-                (work / "config.json").write_text('{"top_title":""}', encoding="utf-8")
+                config = {"top_title": "", "media": {"video": video}}
+                (work / "config.json").write_text(json.dumps(config), encoding="utf-8")
                 (work / "word_track.json").write_text(json.dumps({"aspect": aspect, "words": words}), encoding="utf-8")
                 (work / "rough_segments.json").write_text(json.dumps(rough), encoding="utf-8")
                 (work / "cards.json").write_text(json.dumps(cards), encoding="utf-8")
@@ -641,6 +645,7 @@ class CaptionBoundaryTests(unittest.TestCase):
             work = Path(temp)
             (work / "word_track.json").write_text("{}", encoding="utf-8")
             (work / "rough_segments.json").write_text(json.dumps(rough), encoding="utf-8")
+            (work / "config.json").write_text("{}", encoding="utf-8")
             for left, expected_error in ((" 了之后", "精确"), ("了之后", "助词「了」")):
                 cards = {
                     "L1.1": {"cards": [["今天做完", ""], ["了之后", ""]],
