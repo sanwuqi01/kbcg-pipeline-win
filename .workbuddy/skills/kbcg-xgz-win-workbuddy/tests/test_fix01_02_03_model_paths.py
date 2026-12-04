@@ -539,12 +539,15 @@ class CudaDllOrderTests(unittest.TestCase):
     def test_cuda_missing_cublas_exits_nonzero(self):
         site = self._fake_torch_pkg(self.root / "site1", with_cublas=False)
         sys.modules.pop("torch", None)
+        fake_os = SimpleNamespace(
+            name="nt", environ=os.environ, pathsep=os.pathsep,
+            add_dll_directory=lambda _p: None,
+        )
         try:
-            with mock.patch.dict(sys.modules, {}), \
+            with mock.patch.object(self.module, "os", fake_os), \
+                 mock.patch.dict(sys.modules, {}), \
                  mock.patch.object(sys, "path", [str(site), *sys.path]):
-                import importlib.util
-                # find_spec 需要从我们的假 site 找到 torch
-                with contextlib.redirect_stderr(io.StringIO()) as err:
+                with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as ctx:
                         self.module.prepare_cuda_dll_path("cuda")
             self.assertNotEqual(ctx.exception.code, 0)
@@ -555,14 +558,22 @@ class CudaDllOrderTests(unittest.TestCase):
         site = self._fake_torch_pkg(self.root / "site2", with_cublas=True)
         sys.modules.pop("torch", None)
         saved_path = os.environ.get("PATH", "")
+        fake_os = SimpleNamespace(
+            name="nt", environ=os.environ, pathsep=os.pathsep,
+            add_dll_directory=lambda _p: None,
+        )
         try:
-            with mock.patch.dict(os.environ, {"PATH": saved_path}):
+            with mock.patch.object(self.module, "os", fake_os), \
+                 mock.patch.dict(sys.modules, {}), \
+                 mock.patch.object(sys, "path", [str(site), *sys.path]), \
+                 mock.patch.dict(os.environ, {"PATH": saved_path}):
                 out = io.StringIO()
                 with contextlib.redirect_stderr(out):
                     self.module.prepare_cuda_dll_path("cuda")   # 不抛即通过
                 self.assertIn("CUDA DLL 路径已预置", out.getvalue())
         finally:
             os.environ["PATH"] = saved_path
+            sys.modules.pop("torch", None)
 
     def test_cpu_device_skips_dll_prep_entirely(self):
         """--device cpu：判定函数直接返回 False（不预置、不探测，老机器零变化）。"""
