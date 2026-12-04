@@ -30,7 +30,13 @@ Windows 上 MLX 不可用，改用 CTranslate2 版 faster-whisper 跑**同款权
 「`snapshots/<rev>/` 下文件退化成 0 字节空文件而 `blobs/` 完好」的 Windows 静默损坏
 （见 `03_Windows迁移分析/02_实测记录.md` D2 坑 A）。因此本脚本用
 `snapshot_download(local_dir=...)` 把模型**实体复制**到项目内目录，完全绕开
-symlink 机制，并自带尺寸校验。
+symlink 机制，并自带尺寸校验。首次下载还会在 Windows 上默认注入
+`HF_HUB_DISABLE_SYMLINKS=1`（未开开发者模式的机器建链接会报 `WinError 1314`）。
+
+**权重落在哪（KBCG-FIX-01）**：不再写死 `<skill>/模型/asr/` —— 工作台按 commit sha
+分目录缓存模块，升级一次模块就换一个空目录，权重全丢。现由 `脚本_win/model_paths.py`
+解析：`--model-root` > `KBCG_MODELS_ROOT` > 工作台 `config.local.json` 的
+`models_root`（落 `<models_root>/asr/`）> 旧 `<skill>/模型/asr/`（只读回退）。
 
 **CUDA 上的 Windows 坑**：CTranslate2 需要 `cublas64_12.dll`，但它不自带、本机也没装
 CUDA Toolkit，而该 DLL 其实在 `torch/lib/` 里。故 CUDA 设备下必须先
@@ -64,6 +70,11 @@ import os
 import sys
 import time
 from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:      # 被 -c / 测试按文件路径 import 时也能找到同目录模块
+    sys.path.insert(0, str(_HERE))
+import model_paths  # noqa: E402
 
 # allow_patterns：只取 CT2 推理真正需要的文件（faster-whisper 同款清单）
 _ALLOW = [
@@ -99,8 +110,15 @@ def resolve_repo(model_id: str) -> str:
 
 
 def fetch_model(model_id: str, model_root: Path, offline: bool) -> Path:
-    """把模型实体复制到本地目录（不用 symlink），并校验文件尺寸非 0。"""
+    """把模型实体复制到本地目录（不用 symlink），并校验文件尺寸非 0。
+
+    model_root 由调用方经 `model_paths.asr_model_root()` 解析后传入：
+    工作台机器落 `<models_root>/asr/`，未配置的机器回退 skill 内旧位置。
+    """
     from huggingface_hub import snapshot_download
+
+    if model_paths.ensure_windows_no_symlinks():
+        eprint("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1），模型按实体文件落盘")
 
     repo = resolve_repo(model_id)
     safe = repo.replace("/", "__")
@@ -177,6 +195,12 @@ def prepare_cuda_dll_path(device: str) -> None:
         if not torch_lib.is_dir():
             eprint(f"⚠ torch/lib 不存在：{torch_lib}")
             return
+        # 复核（KBCG-FIX-02）：CUDA 版 torch 的 wheel 里一定有 cublas64_12.dll；
+        # CPU 版没有。缺它时 CTranslate2 会在建模型那一刻报「找不到 cublas64_12.dll」，
+        # 与本脚本无关却极难归因 —— 这里提前一行点明，避免把环境问题误判成转写 bug。
+        if not (torch_lib / "cublas64_12.dll").is_file():
+            eprint(f"⚠ {torch_lib} 里没有 cublas64_12.dll —— 当前 torch 可能是 CPU 版或"
+                   f"非 cu12x 构建，CTranslate2 将无法加载 CUDA 后端")
         os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
         if hasattr(os, "add_dll_directory"):
             os.add_dll_directory(str(torch_lib))
@@ -192,9 +216,9 @@ def main() -> int:
     ap.add_argument("--outdir", type=Path, required=True, help="工作目录（输出 *_words.json）")
     ap.add_argument("--model", default="large-v3-turbo",
                     help="faster-whisper 别名或 HF repo id（默认 large-v3-turbo）")
-    ap.add_argument("--model-root", type=Path,
-                    default=Path(__file__).resolve().parent.parent / "模型" / "asr",
-                    help="模型实体存放目录（默认 win-port/模型/asr）")
+    ap.add_argument("--model-root", type=Path, default=None,
+                    help="模型实体存放目录**本身**（不给则自动解析：<models_root>/asr，"
+                         "回退 <skill>/模型/asr；也可用 KBCG_MODELS_ROOT 指定根目录）")
     ap.add_argument("--language", default="zh", help="默认 zh（对齐 SKILL.md:115）")
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     ap.add_argument("--beam-size", type=int, default=1,
@@ -222,7 +246,9 @@ def main() -> int:
     if "aligned" in out_name:
         raise SystemExit(f"⛔ 输出名不能含 'aligned'：{out_name}")
 
-    model_path = fetch_model(args.model, args.model_root, args.offline)
+    model_root, model_root_source = model_paths.asr_model_root(args.model_root)
+    eprint(f"模型目录: {model_root_source}")
+    model_path = fetch_model(args.model, model_root, args.offline)
     device, compute_type = pick_device(args.device)
     prepare_cuda_dll_path(device)      # 必须在 import ctranslate2 之前（见函数文档）
 

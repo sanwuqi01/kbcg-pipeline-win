@@ -66,22 +66,32 @@
     "asr": {
       "id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
       "alias": "large-v3-turbo",
-      "how": "脚本_win/转写_faster_whisper.py 的 fetch_model()，snapshot_download(local_dir=...) 实体复制",
-      "lands_at": "<skill>/模型/asr/mobiuslabsgmbh__faster-whisper-large-v3-turbo/",
+      "how": "脚本_win/转写_faster_whisper.py 的 fetch_model()，snapshot_download(local_dir=...) 实体复制；落地目录由 脚本_win/model_paths.py 解析",
+      "lands_at": "<models_root>/asr/mobiuslabsgmbh__faster-whisper-large-v3-turbo/",
+      "models_root_from": "脚本_win/model_paths.py：--model-root（视作权重目录本身，老语义不变）> KBCG_MODELS_ROOT（根目录，落 <根>/asr）> 工作台 config.local.json 的 models_root（同上）> 旧位置 <skill>/模型/asr/（只读回退）",
+      "why_outside_skill": "工作台按 commit sha 分目录缓存模块（.workbench/modules/kbcg/<sha>），权重若放在 skill 包内，每次升级模块都会换空目录并重下 1546 MB。",
       "size_mb": 1546,
       "required_files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.json", "preprocessor_config.json"]
     },
     "aligner": {
       "id": "Qwen/Qwen3-ForcedAligner-0.6B-hf",
-      "how": "HuggingFace 缓存（HF_HOME 或默认 ~/.cache/huggingface/hub）",
+      "how": "HuggingFace 缓存（HF_HOME 或默认 ~/.cache/huggingface/hub）；设 KBCG_ALIGNER_MODEL_DIR 时改为 snapshot_download(local_dir=…) 实体复制到该绝对目录",
       "size_mb": 1830,
       "required_snapshot_files": ["config.json", "model.safetensors", "tokenizer.json", "processor_config.json"],
-      "gotcha": "HF 缓存在 Windows 上可能静默损坏：blobs/ 数据完好但 snapshots/<rev>/ 下是 0 字节空文件。不要急着重下，删掉空快照目录重新 snapshot_download 即可。"
+      "gotcha": "HF 缓存在 Windows 上可能静默损坏：blobs/ 数据完好但 snapshots/<rev>/ 下是 0 字节空文件。不要急着重下，删掉空快照目录重新 snapshot_download 即可。另：Windows 未开开发者模式时建符号链接会报 WinError 1314，脚本已在 Windows 上默认注入 HF_HUB_DISABLE_SYMLINKS=1。"
     },
     "vad": {
       "id": "silero-vad（随 pip 包 silero-vad 6.2.1 分发，首次调用可能拉权重）",
       "how": "load_silero_vad()"
     }
+  },
+
+  "runtime_switches": {
+    "comment": "可选开关，都不是钉死项；脚本里全部有显式默认值，未设置时行为与 KBCG-01 一致。",
+    "KBCG_ALIGNER_DEVICE": "设 cpu → 对齐器跳过全部 CUDA 探测直接用 CPU（工作台环境.cmd 已按此设置）；未设置则自动探测 + 单行回退。",
+    "KBCG_MODELS_ROOT": "覆盖权重落地根目录，优先级高于 config.local.json 的 models_root。",
+    "KBCG_ALIGNER_MODEL_DIR": "对齐器首次下载改为 snapshot_download(local_dir=…) 实体复制到该绝对路径，不碰 HF 缓存。",
+    "HF_HUB_DISABLE_SYMLINKS": "Windows 上由脚本默认注入 1（未开开发者模式建符号链接会报 WinError 1314）；显式设过则不覆盖。"
   },
 
   "capcut_mate": {

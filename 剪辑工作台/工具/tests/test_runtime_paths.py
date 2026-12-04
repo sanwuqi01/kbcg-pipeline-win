@@ -25,6 +25,43 @@ def load_tool(filename: str, name: str):
     return module
 
 
+def make_dir_link(link: Path, target: Path) -> str:
+    """给目录建链接，返回实际用到的机制：`symlink` 或 `junction`。
+
+    为什么不是纯符号链接：Windows 建目录符号链接需要管理员权限或开发者模式，未开时
+    `New-Item -ItemType SymbolicLink` 报「此操作需要管理员权限」。Junction（`mklink /J`）
+    是无需提权的等价物，且 `Path.resolve()` 一样会把它解析成真实目标 —— 本用例要验的
+    「链接解析后落在源码内必须被拒」在两种机制下语义一致。
+
+    两条路都走不通才抛 OSError，由用例如实失败（而不是悄悄跳过）。
+    """
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return "symlink"
+    except (OSError, NotImplementedError) as symlink_error:
+        if os.name != "nt":
+            raise OSError(f"当前系统不允许创建目录符号链接: {symlink_error}") from symlink_error
+        completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace")
+        if completed.returncode != 0 or not link.exists():
+            raise OSError(
+                f"符号链接与 Junction 都创建失败: {completed.stdout} {completed.stderr}"
+            ) from symlink_error
+        return "junction"
+
+
+def remove_dir_link(link: Path) -> None:
+    """删除目录链接本身（Junction 用 rmdir，符号链接两条路都试）。"""
+    for remove in (os.rmdir, os.unlink):
+        try:
+            remove(link)
+            return
+        except OSError:
+            continue
+    raise OSError(f"删不掉目录链接: {link}")
+
+
 class RuntimePathsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -141,8 +178,8 @@ class RuntimePathsTest(unittest.TestCase):
         cases.append(({"KBCG_OUTPUT_ROOT": str(nested)}, "KBCG_OUTPUT_ROOT"))
         source_link = Path(self.tmp.name) / "源码 链接"
         try:
-            source_link.symlink_to(source, target_is_directory=True)
-        except (OSError, NotImplementedError):
+            make_dir_link(source_link, source)
+        except OSError:
             pass
         else:
             cases.append(({"KBCG_INPUT_ROOT": str(source_link)}, "KBCG_INPUT_ROOT"))
@@ -270,15 +307,16 @@ class RuntimePathsTest(unittest.TestCase):
             with self.subTest(target=target):
                 child.rmdir()
                 try:
-                    child.symlink_to(target, target_is_directory=True)
-                except (OSError, NotImplementedError):
+                    # Windows 非提权环境用 Junction 顶替符号链接，保证该用例零跳过。
+                    make_dir_link(child, target)
+                except OSError as exc:
                     child.mkdir()
-                    self.skipTest("当前系统不允许创建目录符号链接")
+                    self.fail(f"目录链接建不出来，无法验证解析防护: {exc}")
                 try:
                     with self.env(), self.assertRaises(SystemExit):
                         resolve_runtime_paths(WORKBENCH)
                 finally:
-                    child.unlink()
+                    remove_dir_link(child)
                     child.mkdir()
 
 

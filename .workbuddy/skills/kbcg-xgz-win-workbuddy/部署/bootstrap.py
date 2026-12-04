@@ -30,6 +30,11 @@ DEPLOY_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = DEPLOY_DIR.parent
 CONTRACT_PATH = DEPLOY_DIR / "环境契约.json"
 
+_SCRIPTS_WIN = SKILL_ROOT / "脚本_win"
+if str(_SCRIPTS_WIN) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_WIN))
+import model_paths  # noqa: E402  权重落地目录解析（KBCG-FIX-01）
+
 REQ_PIPELINE = DEPLOY_DIR / "requirements-pipeline.txt"
 REQ_CAPCUT = DEPLOY_DIR / "requirements-capcutmate.txt"
 
@@ -387,7 +392,12 @@ def step_models(skip: bool, python: Path | None) -> None:
         fail("没有可用的管线解释器，模型无法下载")
         return
 
-    model_root = SKILL_ROOT / "模型" / "asr"
+    # 权重落地目录：与 转写_faster_whisper.py 共用同一套解析（KBCG-FIX-01），
+    # 否则安装脚本下到旧位置、运行时又读 models_root，两边各下一份 1.5 GB。
+    model_root, model_root_source = model_paths.asr_model_root()
+    info(f"ASR 权重目录：{model_root_source}")
+    if model_paths.ensure_windows_no_symlinks():
+        info("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1）")
     dest = model_root / "mobiuslabsgmbh__faster-whisper-large-v3-turbo"
     scripts_win = str(SKILL_ROOT / "脚本_win")
     extra = {"HF_ENDPOINT": HF_MIRROR} if os.environ.get("_XGZ_HF_MIRROR") else {}
@@ -587,6 +597,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--python", default=None, help="指定用于建环境的 Python 3.11+")
     p.add_argument("--cpu", action="store_true", help="装 CPU 版 torch（无显卡机器）")
     p.add_argument("--hf-mirror", action="store_true", help="用 hf-mirror.com 下载模型")
+    p.add_argument("--models-root", default=None,
+                   help="权重落地根目录（默认按工作台 config.local.json 的 models_root 解析；"
+                        "落 <models-root>/asr/）")
     p.add_argument("--skip", default="", help="逗号分隔：env,tools,models,capcut,fonts,doctor")
     return p
 
@@ -601,6 +614,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["_XGZ_CPU"] = "1"
     if args.hf_mirror:
         os.environ["_XGZ_HF_MIRROR"] = "1"
+    if args.models_root:
+        os.environ[model_paths.ENV_MODELS_ROOT] = args.models_root
     skipped = {s.strip() for s in args.skip.split(",") if s.strip()}
 
     contract = load_contract()
