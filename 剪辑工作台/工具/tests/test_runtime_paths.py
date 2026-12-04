@@ -179,9 +179,14 @@ class RuntimePathsTest(unittest.TestCase):
         source_link = Path(self.tmp.name) / "源码 链接"
         try:
             make_dir_link(source_link, source)
-        except OSError:
-            pass
+        except OSError as exc:
+            # 不许静默跳过：这条子用例验的是「链接解析后落在源码内必须被拒」，
+            # 链接建不出来就等于漏测，而整套测试仍会报全绿。如实失败，别吞异常。
+            self.fail(f"目录链接建不出来，无法验证「链接解析落在源码内必须被拒」: {exc}")
         else:
+            # 链接本身留在 TemporaryDirectory 里由清理器删除（Junction 是 reparse point，
+            # rmtree 只删链接不跟进目标）；显式登记一次更直观，也防止目标被误删。
+            self.addCleanup(remove_dir_link, source_link)
             cases.append(({"KBCG_INPUT_ROOT": str(source_link)}, "KBCG_INPUT_ROOT"))
         for changes, expected in cases:
             env = dict(roots)
