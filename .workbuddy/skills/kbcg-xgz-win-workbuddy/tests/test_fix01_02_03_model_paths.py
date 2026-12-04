@@ -313,6 +313,24 @@ class AlignerSnapshotDownloadTests(unittest.TestCase):
         self.assertEqual(calls, [])                             # 零下载
         self.assertIn(str(self.mirror), out.getvalue())
 
+    def test_complete_mirror_beats_existing_hf_snapshot(self):
+        self.complete_mirror()
+        calls: list = []
+        torch, _calls = fake_torch()
+        transformers, _model = fake_transformers()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, clean_env(**{self.module.ENV_MODEL_DIR: str(self.mirror)}),
+                             clear=True), \
+             mock.patch.dict(sys.modules, {"torch": torch, "transformers": transformers,
+                                           "huggingface_hub": self.fake_hub(calls)}), \
+             mock.patch.object(self.module, "local_snapshot", return_value="/old/hf/snapshot"), \
+             contextlib.redirect_stdout(out):
+            aligner = self.module.Qwen3ForcedAligner(device="cpu")
+            aligner._ensure_loaded()
+        self.assertEqual(calls, [])
+        self.assertEqual(aligner._source, str(self.mirror))
+        self.assertIn(str(self.mirror), out.getvalue())
+
     def test_offline_without_any_snapshot_still_raises(self):
         torch, _calls = fake_torch()
         transformers, _model = fake_transformers()
@@ -522,9 +540,35 @@ class OfflineLegacyWeightsTests(unittest.TestCase):
         paths = self.module.model_paths
         vocab = self.dest / "vocabulary.json"
         vocab.unlink()
-        self.assertEqual(paths.incomplete_asr_files(self.dest), ["vocabulary.*"])
+        # vocabulary.bak 不是 CTranslate2 合法词表，必须被拒绝
+        (self.dest / "vocabulary.bak").write_bytes(b"backup")
+        self.assertEqual(paths.incomplete_asr_files(self.dest), ["vocabulary.json|vocabulary.txt"])
+        self.assertFalse(paths.is_complete_asr_dir(self.dest))
         (self.dest / "vocabulary.txt").write_bytes(b"x")
         self.assertTrue(paths.is_complete_asr_dir(self.dest))
+
+    def test_small_model_does_not_require_preprocessor_config(self):
+        paths = self.module.model_paths
+        small_repo = "Systran/faster-whisper-small"
+        dest_small = self.new_dir / small_repo.replace("/", "__")
+        dest_small.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt"):
+            (dest_small / name).write_bytes(b"x")
+        self.assertEqual(paths.incomplete_asr_files(dest_small, model_id=small_repo), [])
+        self.assertTrue(paths.is_complete_asr_dir(dest_small, model_id=small_repo))
+        # large-v3-turbo 仍必须含 preprocessor_config.json
+        self.assertEqual(
+            paths.incomplete_asr_files(dest_small, model_id=self.MODEL),
+            ["preprocessor_config.json"],
+        )
+        hub = SimpleNamespace(snapshot_download=mock.Mock())
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False), \
+             contextlib.redirect_stderr(io.StringIO()):
+            got = self.module.fetch_model(small_repo, self.new_dir, offline=True)
+        self.assertEqual(got, dest_small)
+        hub.snapshot_download.assert_not_called()
 
     def test_read_candidates_none_keeps_r1_behavior(self):
         """read_candidates=None → 视为 [model_root]（r1 兼容：新目录有权重即用）。"""
@@ -762,13 +806,43 @@ class PrefetchWeightsToolTests(unittest.TestCase):
         hub.snapshot_download.assert_not_called()
 
     def test_aligner_none_snapshot_hard_fails(self):
-        fake_aligner = SimpleNamespace(fetch_snapshot=lambda repo, dl: None)
+        fake_aligner = SimpleNamespace(fetch_snapshot=lambda repo, dl, offline=False: None)
         with mock.patch.dict(sys.modules, {"aligner_win": fake_aligner}), \
              mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
                                return_value=False):
             with self.assertRaises(SystemExit):
                 self.module.main(["--repo", "Q/x", "--kind", "aligner",
                                   "--download-dir", str(self.root / "实体目录")])
+
+    def test_aligner_offline_flag_forwards_local_files_only(self):
+        seen: list = []
+
+        def fake_fetch(repo, dl, offline=False):
+            seen.append((repo, dl, offline))
+            return None
+
+        fake_aligner = SimpleNamespace(fetch_snapshot=fake_fetch)
+        with mock.patch.dict(sys.modules, {"aligner_win": fake_aligner}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            with self.assertRaises(SystemExit):
+                self.module.main(["--repo", "Q/x", "--kind", "aligner", "--offline"])
+        self.assertEqual(seen, [("Q/x", None, True)])
+
+        # 端到端验证 aligner_win.fetch_snapshot(offline=True) 传 local_files_only=True
+        aligner_mod = load_by_path(SCRIPTS_WIN / "aligner_win.py", "aligner_win_offline_test")
+        dl_calls: list = []
+
+        def snapshot_download(**kwargs):
+            dl_calls.append(kwargs)
+            raise RuntimeError("offline miss")
+
+        hub = SimpleNamespace(snapshot_download=snapshot_download)
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(aligner_mod, "local_snapshot", return_value=None):
+            got = aligner_mod.fetch_snapshot("Q/x", None, offline=True)
+        self.assertIsNone(got)
+        self.assertEqual(dl_calls, [{"repo_id": "Q/x", "local_files_only": True}])
 
 
 class HubImportOrderTests(unittest.TestCase):

@@ -15,7 +15,7 @@ r2 起所有路径一律经 **sys.argv** 传入本工具，杜绝字符串拼接
 
     # 对齐器：与 aligner_win.fetch_snapshot 同一套逻辑
     prefetch_weights.py --kind aligner --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
-        [--download-dir <KBCG_ALIGNER_MODEL_DIR 实体目录>]
+        [--download-dir <KBCG_ALIGNER_MODEL_DIR 实体目录>] [--offline]
 
 成功打印 `Fetched: <路径>` / `SNAPSHOT=<路径>`；失败以非零码退出并显式报错
 （**无静默失败**：显式 download-dir 不完整时不会静默回落 repo id）。
@@ -48,10 +48,11 @@ def fetch_asr(repo: str, download_dir: Path, read_candidates: list[Path],
                           read_candidates=read_candidates)
 
 
-def fetch_aligner(repo: str, download_dir: Path | None) -> str:
+def fetch_aligner(repo: str, download_dir: Path | None,
+                  offline: bool = False) -> str:
     import aligner_win  # noqa: PLC0415
 
-    got = aligner_win.fetch_snapshot(repo, download_dir)
+    got = aligner_win.fetch_snapshot(repo, download_dir, offline=offline)
     if got is None:
         raise SystemExit(
             f"⛔ 对齐器预拉未就位（repo id：{repo}）。"
@@ -77,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.kind == "aligner":
-        print(f"SNAPSHOT={fetch_aligner(args.repo, args.download_dir)}")
+        print(f"SNAPSHOT={fetch_aligner(args.repo, args.download_dir, offline=args.offline)}")
         return 0
     download_dir = args.download_dir
     if download_dir is None:

@@ -106,13 +106,16 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
             (lib / "cublas64_12.dll").write_bytes(b"MZ")
         return lib
 
-    def run_entry(self, device: str, *, expected_dll: Path | None = None):
+    def run_entry(self, device: str, *, expected_dll: Path | None = None,
+                  extra_path: Path | None = None):
         env = os.environ.copy()
         env.update({
             "PYTHONPATH": os.pathsep.join((str(self.site), str(SCRIPT.parent))),
             "PYTHONIOENCODING": "utf-8",
             "KBCG_TEST_IMPORT_LOG": str(self.log),
         })
+        if extra_path is not None:
+            env["PATH"] = str(extra_path) + os.pathsep + env.get("PATH", "")
         if expected_dll is not None:
             env["KBCG_TEST_EXPECT_DLL"] = str(expected_dll)
         else:
@@ -168,6 +171,19 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
         self.assertEqual(self.output_device(), ("cuda", "int8_float16"))
         self.assertEqual(self.events(),
                          [f"dll:{lib}", "hub", "ctranslate2", "torch",
+                          "model:cuda:int8_float16"])
+
+    def test_explicit_cuda_with_cpu_torch_uses_cublas_from_path(self):
+        self.add_torch(cublas=False, cuda=False)
+        cuda_bin = self.root / "cuda_toolkit_bin"
+        cuda_bin.mkdir()
+        (cuda_bin / "cublas64_12.dll").write_bytes(b"MZ")
+        result = self.run_entry("cuda", expected_dll=cuda_bin, extra_path=cuda_bin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("已由 PATH 提供", result.stderr)
+        self.assertEqual(self.output_device(), ("cuda", "int8_float16"))
+        self.assertEqual(self.events(),
+                         [f"dll:{cuda_bin}", "hub", "ctranslate2",
                           "model:cuda:int8_float16"])
 
     def test_explicit_cpu_skips_torch_and_dll_prep(self):

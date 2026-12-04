@@ -124,13 +124,15 @@ def _snapshot_complete(path: Path) -> bool:
         return False
 
 
-def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
+def fetch_snapshot(model_id: str, local_dir: Path | None = None,
+                   *, offline: bool = False) -> str | None:
     """首次下载对齐器权重（KBCG-FIX-03 r2）。
 
     Windows 未开开发者模式时 `snapshot_download` 建符号链接会报 `WinError 1314`，
     故默认注入 `HF_HUB_DISABLE_SYMLINKS=1`（已显式设置过——**包括空串**——则不
     覆盖；模块顶部已保证在任何 Hub/Transformers 导入之前生效）。给了 `local_dir`
     就走实体复制（不碰 HF 缓存），否则仍按原行为落 HF 缓存，老机器零变化。
+    `offline=True` 时严格只读本地（`local_files_only=True`），不联网。
 
     r2 失败语义（无静默失败红线）：
     - **显式给了 local_dir**：下载抛异常、或下载后关键文件缺失/0 字节 →
@@ -141,12 +143,22 @@ def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
       （老机器零变化）。
     """
     model_paths.ensure_windows_no_symlinks()
+    if local_dir is not None and _snapshot_complete(local_dir):
+        return str(local_dir)
+    if local_dir is None and offline:
+        hit = local_snapshot(model_id)
+        if hit is not None:
+            return hit
     try:
         from huggingface_hub import snapshot_download
 
         if local_dir is not None:
             print(f"下载对齐器权重 {model_id} → {local_dir}（实体复制，不走符号链接）")
-            snapshot_download(repo_id=model_id, local_dir=str(local_dir))
+            snapshot_download(
+                repo_id=model_id,
+                local_dir=str(local_dir),
+                local_files_only=offline,
+            )
             if not _snapshot_complete(local_dir):
                 missing = [name for name in _REQUIRED_SNAPSHOT_FILES
                            if not ((local_dir / name).is_file()
@@ -157,7 +169,7 @@ def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
                     "   删除该目录后重跑；不要相信「下载完成」的旧目录。"
                 )
             return str(local_dir)
-        snapshot_download(repo_id=model_id)
+        snapshot_download(repo_id=model_id, local_files_only=offline)
         return local_snapshot(model_id)
     except Exception as exc:  # noqa: BLE001
         if local_dir is not None:
@@ -167,8 +179,12 @@ def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
                 "   显式指定的 KBCG_ALIGNER_MODEL_DIR 不可用时按契约硬失败，"
                 "不静默改走 HF 缓存。"
             ) from exc
-        print(f"⚠ 对齐器权重下载未完成（{type(exc).__name__}: {exc}），"
-              f"回退到直接按 repo id 加载", file=sys.stderr)
+        if offline:
+            print(f"⚠ 离线模式未在本地 HF 缓存找到对齐器权重（{type(exc).__name__}: {exc}）",
+                  file=sys.stderr)
+        else:
+            print(f"⚠ 对齐器权重下载未完成（{type(exc).__name__}: {exc}），"
+                  f"回退到直接按 repo id 加载", file=sys.stderr)
         return None
 
 
@@ -340,12 +356,14 @@ class Qwen3ForcedAligner:
                 )
                 self._dtype = torch.bfloat16 if major >= 8 else torch.float16
 
-        # 离线优先：本地有完整快照就不再向 Hub 发任何请求。
+        # 离线优先：若显式配置了 KBCG_ALIGNER_MODEL_DIR 且实体目录已完整就位，
+        # 优先使用该实体目录（与 bootstrap 预拉落点一致，不被旧 HF 快照抢占）；
+        # 否则再检查旧 HF 缓存快照。
         mirror = model_paths.resolve_aligner_model_dir()
-        source = local_snapshot(self.model_id)
-        if source is None and mirror is not None and _snapshot_complete(mirror):
-            # KBCG-FIX-03：指定了实体目录且已完整就位，直接当本地快照用（零联网）。
+        if mirror is not None and _snapshot_complete(mirror):
             source = str(mirror)
+        else:
+            source = local_snapshot(self.model_id)
         if source is None:
             if os.environ.get("HF_HUB_OFFLINE") == "1":
                 raise RuntimeError(

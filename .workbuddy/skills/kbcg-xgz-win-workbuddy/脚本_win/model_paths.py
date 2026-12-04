@@ -40,10 +40,14 @@ ENV_MODELS_ROOT = "KBCG_MODELS_ROOT"
 #: 显式指定 config.local.json 路径的环境变量；文件不存在时响亮失败，不静默降级
 ENV_CONFIG_LOCAL = "KBCG_CONFIG_LOCAL"
 ENV_ALIGNER_MODEL_DIR = "KBCG_ALIGNER_MODEL_DIR"
-#: CT2 下载和本地完整性校验共用的必需文件模式。
+#: CT2 下载过滤白名单（只允许真实必需文件，排除 vocabulary.bak 等杂项；
+#: 其中 preprocessor_config.json 仅 large-v3 / turbo 等 128-mel 模型必需，见 incomplete_asr_files）。
 ASR_REQUIRED_PATTERNS = [
-    "config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
+    "config.json", "model.bin", "tokenizer.json",
+    "vocabulary.json", "vocabulary.txt", "preprocessor_config.json",
 ]
+_ASR_CORE_FILES = ("config.json", "model.bin", "tokenizer.json")
+_ASR_VOCAB_FILES = ("vocabulary.json", "vocabulary.txt")
 #: 工作台部署契约里 models_root 下的 ASR 子目录名
 ASR_SUBDIR = "asr"
 #: 工作台 config.local.json 的相对位置
@@ -181,27 +185,50 @@ def asr_model_dirs(explicit=None, start: Path | None = None) -> tuple[Path, list
         f"{fallback}（来源：无 models_root，沿用旧位置·既读也写，建议配置迁出）"
 
 
-def incomplete_asr_files(directory: Path) -> list[str]:
+def requires_preprocessor_config(model_id: str | None) -> bool:
+    """large-v3 / turbo（128-mel）需要 preprocessor_config.json；small 等 80-mel 模型官方不含该文件。"""
+    if model_id is None:
+        return True
+    lowered = model_id.lower()
+    return "large-v3" in lowered or "turbo" in lowered
+
+
+def incomplete_asr_files(directory: Path, model_id: str | None = None) -> list[str]:
     """列出缺失或为空的 ASR 必需文件。空列表表示权重已就位。"""
-    missing = []
-    for pattern in ASR_REQUIRED_PATTERNS:
-        files = [path for path in directory.glob(pattern) if path.is_file()]
-        if files:
-            missing.extend(path.name for path in files if path.stat().st_size == 0)
+    missing: list[str] = []
+    for name in _ASR_CORE_FILES:
+        path = directory / name
+        if not path.is_file() or path.stat().st_size == 0:
+            missing.append(name)
+
+    # CTranslate2 只读取 vocabulary.json 或 vocabulary.txt，不认 vocabulary.bak 等其他后缀。
+    vocab_hits = [directory / name for name in _ASR_VOCAB_FILES if (directory / name).is_file()]
+    valid_vocab = [path for path in vocab_hits if path.stat().st_size > 0]
+    if not valid_vocab:
+        if vocab_hits:
+            missing.extend(path.name for path in vocab_hits if path.stat().st_size == 0)
         else:
-            missing.append(pattern)
+            missing.append("vocabulary.json|vocabulary.txt")
+
+    preproc = directory / "preprocessor_config.json"
+    if requires_preprocessor_config(model_id):
+        if not preproc.is_file() or preproc.stat().st_size == 0:
+            missing.append("preprocessor_config.json")
+    elif preproc.is_file() and preproc.stat().st_size == 0:
+        missing.append("preprocessor_config.json")
+
     return missing
 
 
-def is_complete_asr_dir(directory: Path) -> bool:
-    return not incomplete_asr_files(directory)
+def is_complete_asr_dir(directory: Path, model_id: str | None = None) -> bool:
+    return not incomplete_asr_files(directory, model_id=model_id)
 
 
 def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | None:
     """按读取顺序返回首个完整的 ASR 权重目录。"""
     for base in candidates:
         dest = local_dir_for(model_id, base)
-        if is_complete_asr_dir(dest):
+        if is_complete_asr_dir(dest, model_id=model_id):
             return dest
     return None
 

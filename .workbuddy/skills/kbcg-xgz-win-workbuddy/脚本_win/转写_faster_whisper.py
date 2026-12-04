@@ -139,7 +139,7 @@ def fetch_model(model_id: str, model_root: Path, offline: bool,
         allow_patterns=model_paths.ASR_REQUIRED_PATTERNS,
         local_files_only=offline,
     )
-    missing = model_paths.incomplete_asr_files(dest)
+    missing = model_paths.incomplete_asr_files(dest, model_id=repo)
     if missing:
         raise SystemExit(f"⛔ ASR 必需文件缺失或为 0 字节 {missing}：{dest}")
     return dest
@@ -175,20 +175,27 @@ def _cuda_needs_dll_prep(device: str) -> bool:
 _cuda_dll_directory_handle = None
 
 
+def _find_dll_on_path(dll_name: str) -> Path | None:
+    """检查 PATH 中是否已存在指定的 Windows DLL（如独立 CUDA Toolkit 的 bin 目录）。"""
+    for raw in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry:
+            continue
+        candidate = Path(entry) / dll_name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def prepare_cuda_dll_path(device: str) -> bool:
-    """把 torch 自带的 CUDA 运行库加进 Windows 的 DLL 搜索路径（KBCG-FIX-02 r2）。
+    """把 CUDA 运行库加进 Windows 的 DLL 搜索路径（KBCG-FIX-02 r2）。
 
     ═══ 为什么必须这么做（Windows 独有 · 实测踩到）═══
     CTranslate2（faster-whisper 的推理后端）在 CUDA 上需要 `cublas64_12.dll`/
     `cudnn64_9.dll`，但它**只自带 cudnn**（`ctranslate2/cudnn64_9.dll`），cublas 不带。
-    而本机没有独立 CUDA Toolkit（`C:\\Program Files\\NVIDIA GPU Computing Toolkit` 不存在），
-    `C:\\Windows\\System32` 也没有这些 DLL → 实测报：
-
-        RuntimeError: Library cublas64_12.dll is not found or cannot be loaded
-
-    这些 DLL **其实就在 torch 的 wheel 里**（`site-packages/torch/lib/`，
-    实测含 cublas64_12 / cublasLt64_12 / cudnn64_9 / cudart64_12 等 37 个）。
-    torch 自己加载时会处理路径，但 CTranslate2 不会 → 必须由调用方显式加进搜索路径。
+    无独立 CUDA Toolkit 时，这些 DLL 在 CUDA 版 torch 的 wheel 里（`site-packages/torch/lib/`）。
+    若本机已通过独立 CUDA Toolkit 把 `cublas64_12.dll` 放进 `PATH`，则即使装着 CPU 版
+    torch 也同样可用，不能误伤。
 
     注意 Python 3.8+ 在 Windows 上**不再使用 PATH 查找已加载模块的依赖**，
     所以要同时做两件事：改 `PATH`（给 CTranslate2 自己的 LoadLibrary 用）
@@ -197,29 +204,44 @@ def prepare_cuda_dll_path(device: str) -> bool:
     ═══ 导入顺序与缺件处理 ═══
     - 调用时机：main() 在**任何** `import faster_whisper` / `import ctranslate2`
       与权重下载之前调用（`resolve_repo()` 会连带导入，所以它也排在后面）；
-    - 显式 cuda 缺 torch 或 cublas 时硬失败；auto 缺件时提示并返回 False，
-      调用方在导入 CTranslate2 前选择 CPU。
+    - 先查 `torch/lib/cublas64_12.dll`，若缺失再查 `PATH` 中的 `cublas64_12.dll`；
+    - 两处都缺失时：显式 cuda 硬失败；auto 提示并返回 False，改用 CPU。
     """
     if os.name != "nt" or not _cuda_needs_dll_prep(device):
         return True
     try:
         import importlib.util
+        dll_dir: Path | None = None
+        torch_err: str | None = None
         spec = importlib.util.find_spec("torch")
         if spec is None or not spec.origin:
-            raise RuntimeError("本机没有 torch，无法定位 cublas64_12.dll")
-        torch_lib = Path(spec.origin).resolve().parent / "lib"
-        if not torch_lib.is_dir():
-            raise RuntimeError(f"torch/lib 不存在：{torch_lib}")
-        # CUDA 版 torch 的 wheel 里一定有 cublas64_12.dll；CPU 版没有。缺它时
-        # CTranslate2 会在建模型那一刻报「找不到 cublas64_12.dll」，与本脚本无关
-        # 却极难归因 —— 在这里明确决定硬失败或 CPU 回退。
-        if not (torch_lib / "cublas64_12.dll").is_file():
-            raise RuntimeError(f"{torch_lib} 里没有 cublas64_12.dll（可能是 CPU 版 torch）")
+            torch_err = "本机没有 torch"
+        else:
+            torch_lib = Path(spec.origin).resolve().parent / "lib"
+            if not torch_lib.is_dir():
+                torch_err = f"torch/lib 不存在：{torch_lib}"
+            elif (torch_lib / "cublas64_12.dll").is_file():
+                dll_dir = torch_lib
+            else:
+                torch_err = f"{torch_lib} 里没有 cublas64_12.dll（可能是 CPU 版 torch）"
+
+        from_path = False
+        if dll_dir is None:
+            hit = _find_dll_on_path("cublas64_12.dll")
+            if hit is not None:
+                dll_dir = hit.parent
+                from_path = True
+            else:
+                raise RuntimeError(f"{torch_err}，且 PATH 中也未找到 cublas64_12.dll")
+
         global _cuda_dll_directory_handle
         if hasattr(os, "add_dll_directory"):
-            _cuda_dll_directory_handle = os.add_dll_directory(str(torch_lib))
-        os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
-        eprint(f"CUDA DLL 路径已预置：{torch_lib}")
+            _cuda_dll_directory_handle = os.add_dll_directory(str(dll_dir))
+        if not from_path:
+            os.environ["PATH"] = str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
+            eprint(f"CUDA DLL 路径已预置：{dll_dir}")
+        else:
+            eprint(f"CUDA DLL 已由 PATH 提供：{dll_dir}")
         return True
     except Exception as exc:  # noqa: BLE001
         reason = f"{type(exc).__name__}: {exc}"
@@ -228,7 +250,7 @@ def prepare_cuda_dll_path(device: str) -> bool:
             return False
         raise SystemExit(
             f"⛔ device=cuda 的 CUDA DLL 预置失败（{reason}）；"
-            "CTranslate2 将无法加载 CUDA 后端。改用 --device cpu 或修好 torch 安装。"
+            "CTranslate2 将无法加载 CUDA 后端。改用 --device cpu 或修好 torch / CUDA Toolkit 安装。"
         ) from exc
 
 
