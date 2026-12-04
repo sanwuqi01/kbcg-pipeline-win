@@ -1,7 +1,6 @@
 """KBCG-FIX-01/02/03 回归：权重落地目录、对齐器 CPU 开关、HF 符号链接默认。
 
-不联网、不加载真模型、不依赖 cwd —— 全部用临时目录与假的 torch / transformers /
-huggingface_hub，只验证分辨率与参数传递。
+在临时目录验证路径、预拉子进程、设备选择与模块导入顺序，不联网或加载模型权重。
 """
 from __future__ import annotations
 
@@ -11,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -384,17 +384,22 @@ class TranscriberModelRootTests(unittest.TestCase):
         self.assertEqual(got, dest)
         self.assertEqual(calls, [])
 
-    def test_zero_byte_model_is_rejected(self):
+    def test_zero_byte_required_file_is_rejected_even_after_download(self):
         model_root = self.root / "模型" / "asr"
         dest = model_root / self.MODEL.replace("/", "__")
         dest.mkdir(parents=True)
         for name in ("config.json", "model.bin", "tokenizer.json"):
-            (dest / name).write_bytes(b"" if name == "model.bin" else b"x")
-        calls: list = []
-        with mock.patch.dict(sys.modules, {"huggingface_hub": self._hub(calls)}), \
-             contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                self.module.fetch_model(self.MODEL, model_root, False)
+            (dest / name).write_bytes(b"x")
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            with self.subTest(name=name):
+                (dest / name).write_bytes(b"")
+                calls = []
+                with mock.patch.dict(sys.modules, {"huggingface_hub": self._hub(calls)}), \
+                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    self.module.fetch_model(self.MODEL, model_root, False)
+                self.assertEqual(len(calls), 1)
+                self.assertIn(name, str(error.exception))
+                (dest / name).write_bytes(b"x")
 
     @staticmethod
     def _hub(calls: list):
@@ -483,7 +488,7 @@ class OfflineLegacyWeightsTests(unittest.TestCase):
                                return_value=True), \
              contextlib.redirect_stderr(io.StringIO()) as err:
             got = self.module.fetch_model(self.MODEL, self.new_dir, offline=True,
-                                          read_candidates=[self.new_dir, self.legacy])
+                                          read_candidates=[str(self.new_dir), str(self.legacy)])
         self.assertEqual(got, self.dest)                 # 命中旧目录的权重
         self.assertEqual(calls, [])                      # 零联网/零下载
         self.assertIn("模型已就位", err.getvalue())
@@ -582,64 +587,98 @@ class CudaDllOrderTests(unittest.TestCase):
         self.assertTrue(self.module._cuda_needs_dll_prep("auto"))
 
 
-class BootstrapNoSourceStringPathsTests(unittest.TestCase):
-    """FIX-01 r2：bootstrap 子进程传路径必须经 argv / 环境变量，
-    绝不拼进 Python 源码字符串（含撇号路径会 SyntaxError）。"""
+class BootstrapPrefetchTests(unittest.TestCase):
+    """运行真实预拉子进程与参数解析，只在 Hub 下载边界提供小文件或错误。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
-        # 影子 skill：bootstrap 依赖 脚本_win/model_paths.py 与 SKILL.md
-        self.skill = self.root / "skill O'Brien"          # 整条链含撇号
-        (self.skill / "脚本_win").mkdir(parents=True)
-        shutil.copy2(SCRIPTS_WIN / "model_paths.py",
-                     self.skill / "脚本_win" / "model_paths.py")
-        (self.skill / "SKILL.md").write_text("# stub", encoding="utf-8")
-        (self.skill / "部署").mkdir()
-        shutil.copy2(DEPLOY_DIR / "bootstrap.py", self.skill / "部署" / "bootstrap.py")
-        shutil.copy2(DEPLOY_DIR / "prefetch_weights.py",
-                     self.skill / "部署" / "prefetch_weights.py")
-        self.module = load_by_path(self.skill / "部署" / "bootstrap.py",
-                                   "bootstrap_r2")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "模型 O'Brien"
+        self.root.mkdir()
+        self.module = load_by_path(DEPLOY_DIR / "bootstrap.py", "bootstrap_prefetch")
+        self.module.ASSUME_YES = True
+        self.models = self.root / "models"
+        self.skill = self.root / "skill"
+        self.mirror = self.root / "对齐器快照"
+        env = mock.patch.dict(os.environ, clean_env(
+            PYTHONPATH=str(self.root),
+            HF_HUB_OFFLINE="1",
+            KBCG_MODELS_ROOT=str(self.models),
+            KBCG_ALIGNER_MODEL_DIR=str(self.mirror),
+        ), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        skill_root = mock.patch.object(self.module.model_paths, "skill_root", return_value=self.skill)
+        skill_root.start()
+        self.addCleanup(skill_root.stop)
 
-    def test_step_models_runs_subprocess_with_argv_paths(self):
-        """含撇号根目录下，ASR 预拉子进程命令必须是 [python, prefetch_weights.py,
-        --repo, …, --download-dir, …]——argv 形态，而非 -c 源码字符串。"""
-        captured: list = []
+    def step(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.module.step_models(False, Path(sys.executable), None)
+        return out.getvalue()
 
-        def fake_run_capture(cmd, *, env=None, cwd=None):
-            captured.append(cmd)
-            return 0, "Fetched: <path>"
+    def write_asr(self, base):
+        dest = self.module.model_paths.local_dir_for(self.module.ASR_REPO_ID, base)
+        dest.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (dest / name).write_bytes(b"x")
+        return dest
 
-        fake_py = self.root / "fake python O'Brien.exe"
-        fake_py.write_bytes(b"")
-        self.module.DRY_RUN = False
-        with mock.patch.object(self.module, "run_capture", side_effect=fake_run_capture), \
-             mock.patch.object(self.module, "confirm", return_value=True), \
-             mock.patch.dict(os.environ, clean_env(), clear=True), \
-             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
-                               return_value=False):
-            self.module.step_models(skip=False, python=fake_py,
-                                     models_root_arg=str(self.root / "根'目录"))
-        self.module.DRY_RUN = False
-        self.assertTrue(captured, "应当调起 ASR 预拉子进程")
-        cmd = captured[0]
-        self.assertIn("prefetch_weights.py", str(cmd[1]))
-        self.assertNotIn("-c", cmd[1:3])   # 不再用 python -c <源码字符串>
-        self.assertIn("--download-dir", cmd)
-        self.assertIn("--repo", cmd)
+    def test_first_downloads_use_real_cli_and_report_aligner_snapshot(self):
+        (self.root / "huggingface_hub.py").write_text(
+            "from pathlib import Path\n"
+            "def snapshot_download(*, repo_id, local_dir, **kwargs):\n"
+            "    dest = Path(local_dir)\n"
+            "    dest.mkdir(parents=True)\n"
+            "    names = ['config.json', 'tokenizer.json']\n"
+            "    if repo_id.startswith('Qwen/'):\n"
+            "        names.extend(['model.safetensors', 'processor_config.json'])\n"
+            "    else:\n"
+            "        names.append('model.bin')\n"
+            "    for name in names:\n"
+            "        (dest / name).write_bytes(b'x')\n", encoding="utf-8")
+        out = self.step()
+        self.assertEqual(self.module.FAILURES, [], out)
+        self.assertIn(f"对齐器模型就位：{self.mirror}", out)
+        self.assertTrue((self.mirror / "model.safetensors").is_file())
+        dest = self.module.model_paths.local_dir_for(self.module.ASR_REPO_ID, self.models / "asr")
+        self.assertTrue((dest / "model.bin").is_file())
 
-    def test_bootstrap_source_has_no_fstring_python_literal(self):
-        """bootstrap.py 源码不得再出现把路径拼进 Python 字符串字面量的 -c 调用。"""
-        import re
-        src = (self.skill / "部署" / "bootstrap.py").read_text(encoding="utf-8")
-        code_only = "\n".join(          # 剔除注释行（注释里引用 r1 反例会自匹配）
-            line for line in src.splitlines() if not line.lstrip().startswith("#"))
-        self.assertNotIn("Path(r'{", code_only,
-                         "r1 的单引号 f-string 路径拼接必须清零")
-        self.assertNotIn('python", "-c"', code_only,
-                         "python -c <拼路径源码> 必须清零（一律走 prefetch_weights.py argv）")
+    def test_download_error_is_blocking_only_for_explicit_aligner_directory(self):
+        self.write_asr(self.models / "asr")
+        (self.root / "huggingface_hub.py").write_text(
+            "def snapshot_download(**kwargs):\n"
+            "    raise OSError('injected Hub download failure')\n", encoding="utf-8")
+        out = self.step()
+        self.assertEqual(len(self.module.FAILURES), 1, out)
+        self.assertIn("injected Hub download failure", out)
+        self.assertIn(str(self.mirror), self.module.FAILURES[0])
+        self.assertNotIn("对齐器模型就位", out)
+
+        self.module.FAILURES.clear()
+        del os.environ["KBCG_ALIGNER_MODEL_DIR"]
+        out = self.step()
+        self.assertEqual(self.module.FAILURES, [], out)
+        self.assertIn("不阻塞", out)
+
+    def test_dry_run_cache_miss_starts_no_children(self):
+        self.module.DRY_RUN = True
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("启动了子进程")):
+            out = self.step()
+        self.assertIn("将下载 ASR", out)
+        self.assertIn("--kind aligner", out)
+        self.assertFalse(self.models.exists())
+        self.assertFalse(self.mirror.exists())
+
+    def test_partial_new_asr_cache_is_skipped_in_favor_of_legacy(self):
+        new = self.write_asr(self.models / "asr")
+        (new / "config.json").unlink()
+        legacy = self.write_asr(self.skill / "模型" / "asr")
+        self.module.DRY_RUN = True
+        out = self.step()
+        self.assertIn(f"ASR 模型已就位：{legacy}", out)
+        self.assertNotIn(f"ASR 模型已就位：{new}", out)
+        self.assertNotIn("将下载 ASR", out)
 
 
 class PrefetchWeightsToolTests(unittest.TestCase):
@@ -658,26 +697,25 @@ class PrefetchWeightsToolTests(unittest.TestCase):
 
     def test_asr_argv_paths_flow_into_fetch_model(self):
         download_dir = self.root / "下载 asr O'Brien"
-        seen: dict = {}
-
-        def fake_fetch(repo, dl, offline, read_candidates=None):
-            seen.update(repo=repo, dl=dl, offline=offline, cands=read_candidates)
-            return Path(dl) / "dest"
-
-        fake_fw = SimpleNamespace(fetch_model=fake_fetch)
-        out = io.StringIO()
-        with mock.patch.dict(sys.modules, {"转写_faster_whisper": fake_fw}), \
-             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
-                               return_value=False), \
-             contextlib.redirect_stdout(out):
-            rc = self.module.main(["--repo", "a/b", "--kind", "asr",
-                                   "--download-dir", str(download_dir),
-                                   "--read-candidate=" + str(self.root / "候选1")])
+        partial = download_dir / "a__b"
+        partial.mkdir(parents=True)
+        (partial / "model.bin").write_bytes(b"x")
+        (partial / "tokenizer.json").write_bytes(b"x")
+        legacy = self.root / "旧目录"
+        dest = legacy / "a__b"
+        dest.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (dest / name).write_bytes(b"x")
+        hub = SimpleNamespace(snapshot_download=mock.Mock(side_effect=AssertionError("触发了下载")))
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module, "fetch_asr", wraps=self.module.fetch_asr) as fetch, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = self.module.main(["--repo", "a/b", "--offline", "--download-dir", str(download_dir),
+                                   "--read-candidate", str(download_dir), "--read-candidate", str(legacy)])
         self.assertEqual(rc, 0)
-        self.assertEqual(Path(seen["dl"]), download_dir)
-        self.assertEqual(seen["repo"], "a/b")
-        self.assertEqual([Path(c) for c in seen["cands"]], [self.root / "候选1"])
-        self.assertIn("Fetched:", out.getvalue())
+        fetch.assert_called_once_with("a/b", download_dir, [download_dir, legacy], True)
+        self.assertEqual(out.getvalue().strip(), f"Fetched: {dest}")
+        hub.snapshot_download.assert_not_called()
 
     def test_aligner_none_snapshot_hard_fails(self):
         fake_aligner = SimpleNamespace(fetch_snapshot=lambda repo, dl: None)
@@ -711,8 +749,42 @@ class HubImportOrderTests(unittest.TestCase):
                            "model_paths.ensure_windows_no_symlinks()")
 
     def test_aligner_sets_env_before_any_hub_import(self):
-        self._assert_order(SCRIPTS_WIN / "aligner_win.py",
-                           "model_paths.ensure_windows_no_symlinks()")
+        # 用新进程记录真实包首次导入时的环境，并检查 Hub 固化的值。
+        probe = """
+import os
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+import model_paths
+model_paths.os = SimpleNamespace(name='nt', environ=os.environ)
+watched = {'transformers', 'huggingface_hub'}
+seen = {}
+class ImportProbe:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in watched:
+            seen[fullname] = os.environ.get('HF_HUB_DISABLE_SYMLINKS')
+        return None
+
+assert watched.isdisjoint(sys.modules)
+sys.meta_path.insert(0, ImportProbe())
+import aligner_win
+assert os.environ.get('HF_HUB_DISABLE_SYMLINKS') == sys.argv[2]
+import transformers
+from huggingface_hub import constants
+assert seen == dict.fromkeys(watched, sys.argv[2]), seen
+assert constants.HF_HUB_DISABLE_SYMLINKS is (sys.argv[2] == '1')
+"""
+        for explicit, expected in ((None, "1"), ("0", "0"), ("", "")):
+            with self.subTest(explicit=explicit):
+                env = clean_env()
+                if explicit is not None:
+                    env["HF_HUB_DISABLE_SYMLINKS"] = explicit
+                result = subprocess.run(
+                    [sys.executable, "-c", probe, str(SCRIPTS_WIN), expected],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bootstrap_sets_env_before_any_hub_import(self):
         self._assert_order(DEPLOY_DIR / "bootstrap.py",

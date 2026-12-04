@@ -54,6 +54,7 @@ import model_paths  # noqa: E402
 # 也会连带导入 Hub），事后设置无效。本模块的导入链里 transformers / Hub 都可能被
 # 触发（`from transformers import AutoModelForTokenClassification` 等），所以必须在
 # 模块顶部、任何 transformers / huggingface_hub 导入之前就位。
+model_paths.ensure_windows_no_symlinks()
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 

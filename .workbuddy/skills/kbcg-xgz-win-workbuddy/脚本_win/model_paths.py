@@ -176,17 +176,21 @@ def asr_model_dirs(explicit=None, start: Path | None = None) -> tuple[Path, list
         f"{fallback}（来源：无 models_root，沿用旧位置·既读也写，建议配置迁出）"
 
 
-def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | None:
-    """按序在候选目录里找含完整 ASR 权重的那个（`local_dir_for` 命名）。
+def incomplete_asr_files(directory: Path) -> list[str]:
+    """列出缺失或为空的 ASR 必需文件。空列表表示权重已就位。"""
+    missing = []
+    for name in ("config.json", "model.bin", "tokenizer.json"):
+        path = directory / name
+        if not path.is_file() or path.stat().st_size == 0:
+            missing.append(name)
+    return missing
 
-    完整 = 目标 repo 子目录存在、`model.bin` 与 `tokenizer.json` 非零字节
-    （与 转写_faster_whisper.fetch_model 的校验同口径；多一个冗余文件不算不完整）。
-    """
-    safe = model_id.replace("/", "__")
+
+def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | None:
+    """按读取顺序返回首个完整的 ASR 权重目录。"""
     for base in candidates:
-        dest = base / safe
-        if all((dest / name).is_file() and (dest / name).stat().st_size > 0
-               for name in ("model.bin", "tokenizer.json")):
+        dest = local_dir_for(model_id, base)
+        if not incomplete_asr_files(dest):
             return dest
     return None
 

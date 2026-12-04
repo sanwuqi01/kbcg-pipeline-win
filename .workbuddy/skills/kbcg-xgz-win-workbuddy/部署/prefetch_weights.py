@@ -14,10 +14,10 @@ r2 起所有路径一律经 **sys.argv** 传入本工具，杜绝字符串拼接
         [--read-candidate=<目录>] [--read-candidate=<目录2>] [--offline]
 
     # 对齐器：与 aligner_win.fetch_snapshot 同一套逻辑
-    prefetch_weights.py --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
+    prefetch_weights.py --kind aligner --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
         [--download-dir <KBCG_ALIGNER_MODEL_DIR 实体目录>]
 
-成功打印 `Fetched: <路径>` / `Snapshot: <路径>`；失败以非零码退出并显式报错
+成功打印 `Fetched: <路径>` / `SNAPSHOT=<路径>`；失败以非零码退出并显式报错
 （**无静默失败**：显式 download-dir 不完整时不会静默回落 repo id）。
 """
 from __future__ import annotations
@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--download-dir", type=Path, default=None,
                     help="可写下载目录（ASR：models_root 下的 asr 目录；"
                          "对齐器：KBCG_ALIGNER_MODEL_DIR 实体目录，不给则落 HF 缓存）")
-    ap.add_argument("--read-candidate", action="append", default=None,
+    ap.add_argument("--read-candidate", action="append", type=Path, default=None,
                     help="读取候选目录（可多次；新 models_root 为空时只读检查旧位置）。"
                          "仅 ASR 使用")
     ap.add_argument("--offline", action="store_true", help="只用已下载的权重，不联网")
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.kind == "aligner":
-        print(f"Snapshot: {fetch_aligner(args.repo, args.download_dir)}")
+        print(f"SNAPSHOT={fetch_aligner(args.repo, args.download_dir)}")
         return 0
     download_dir = args.download_dir
     if download_dir is None:
