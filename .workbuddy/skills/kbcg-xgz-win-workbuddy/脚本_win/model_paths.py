@@ -11,7 +11,9 @@ ASR 权重原本落在 `<skill>/模型/asr/` —— 而工作台把模块按 **c
   1. 显式参数 `--model-root`（**权重目录本身**，与老语义一致：调用方给的就是 `…/asr` 这一层）
   2. 环境变量 `KBCG_MODELS_ROOT`（**根目录**，其下按 `asr/` 分）
   3. 工作台 `config.local.json` 的 `models_root`（同上，是根目录，跨模块版本稳定）
-  4. 旧位置 `<skill>/模型/asr/` —— **只读回退**，兼容尚未迁移的老机器
+  4. 旧位置 `<skill>/模型/asr/` —— r2 语义：**读取候选**（已有完整权重则离线直接
+     命中，不重下）兼**无 models_root 时的可写下载目录**（与 r1 之前的落盘行为
+     向后兼容；`asr_model_dirs()` 把这两个口径显式分开）
 
 `config.local.json` 的查找顺序：`KBCG_CONFIG_LOCAL` 指定的文件 → 从起始目录
 （默认当前工作目录）逐级向上 → 从 skill 目录逐级向上，遇到 `<祖先>/管线设置/config.local.json`
@@ -21,7 +23,10 @@ ASR 权重原本落在 `<skill>/模型/asr/` —— 而工作台把模块按 **c
 ═══ Windows 与符号链接（FIX-03）═══
 Windows 未开开发者模式时 `snapshot_download` 建符号链接会报 `WinError 1314`。
 `ensure_windows_no_symlinks()` 在 Windows 上默认注入 `HF_HUB_DISABLE_SYMLINKS=1`，
-使 HF 下载直接写实体文件；显式设过的值不覆盖（尊重运维/测试的显式意图）。
+使 HF 下载直接写实体文件；显式设过的值不覆盖（**包括显式空串 `""`**——真值判断
+会把它误改写成 `1`，见 r2）。注意 `huggingface_hub` 在导入时即固化该常量，本函数
+必须在任何 Hub/Transformers 导入**之前**调用（转写 / 对齐器 / bootstrap 模块
+顶部已就位）。
 """
 from __future__ import annotations
 
@@ -116,13 +121,18 @@ def resolve_models_root(explicit=None, start: Path | None = None) -> tuple[Path 
 
 
 def asr_model_root(explicit=None, start: Path | None = None) -> tuple[Path, str]:
-    """ASR 权重落地目录 + 来源说明。
+    """ASR 权重**读取**候选目录 + 来源说明（KBCG-FIX-01 r2 语义）。
 
     - 命令行显式给的路径**就是权重目录本身**（沿用 `--model-root` 老语义，防止
       `X/asr/asr` 这类套娃）；
     - models_root（env / config.local.json）是**根目录**，其下按 `asr/` 分；
     - 都解析不到时返回旧位置 `<skill>/模型/asr`，并在来源里显式标「只读回退」，
       避免被误读成迁移成功。
+
+    ⚠ 本函数只解决「读的时候先看哪」：命中 models_root 时直接返回；models_root
+    为空目录时**由 readable_asr_root() / asr_read_candidates() 负责回退检查旧位置
+    是否有完整权重**，本函数不代劳（r1 缺口：调用方把本函数返回值直接当
+    `local_dir` 写，导致「只读回退」目录被下载器写脏）。
     """
     if explicit is not None:
         resolved = Path(explicit).expanduser()
@@ -135,16 +145,68 @@ def asr_model_root(explicit=None, start: Path | None = None) -> tuple[Path, str]
     return fallback, f"{fallback}（来源：旧位置·只读回退，建议配置 models_root 迁出）"
 
 
+def asr_model_dirs(explicit=None, start: Path | None = None) -> tuple[Path, list[Path], str]:
+    """返回 (可写下载目录, 读取候选列表, 来源说明)——读取与下载两个口径分开（KBCG-FIX-01 r2）。
+
+    读取候选顺序（`fetch_model` 按序找**完整权重**，先命中先用）：
+      1. 新 `models_root/asr`（env / config.local.json / 显式参数）；
+      2. 旧 `<skill>/模型/asr` —— 只读检查：已有完整权重就**直接读它**（离线
+         `HF_HUB_OFFLINE=1` 下不再被迫重下 1.5 GB），没有才放弃。
+
+    可写下载目录（下载器唯一的 `local_dir` 落点）：
+      - 显式给了 models_root / `--model-root` → 该目录（用户明确指定，可写）；
+      - 否则 → 旧位置 `<skill>/模型/asr`（向后兼容：r1 之前就是这么落的，
+        老机器的既有权重继续在这里被命中；但**文案如实标明**，不再自称只读回退
+        却又写脏它）。
+
+    与 r1 的关键差异：解析到 models_root 时**不再**「新目录为空就死磕新目录」；
+    旧目录有完整权重则读取回退到旧目录（避免已有离线权重的机器启动失败/重下）。
+    """
+    if explicit is not None:
+        resolved = Path(explicit).expanduser()
+        return resolved, [resolved], f"{resolved}（来源：命令行参数）"
+
+    root, source = resolve_models_root()
+    if root is not None:
+        new_dir = root / ASR_SUBDIR
+        candidates = [new_dir, legacy_asr_root()]     # 新目录为空时只读检查旧目录
+        return new_dir, candidates, f"{new_dir}（来源：{source}）"
+    fallback = legacy_asr_root()
+    return fallback, [fallback, legacy_asr_root()], \
+        f"{fallback}（来源：无 models_root，沿用旧位置·既读也写，建议配置迁出）"
+
+
+def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | None:
+    """按序在候选目录里找含完整 ASR 权重的那个（`local_dir_for` 命名）。
+
+    完整 = 目标 repo 子目录存在、`model.bin` 与 `tokenizer.json` 非零字节
+    （与 转写_faster_whisper.fetch_model 的校验同口径；多一个冗余文件不算不完整）。
+    """
+    safe = model_id.replace("/", "__")
+    for base in candidates:
+        dest = base / safe
+        if all((dest / name).is_file() and (dest / name).stat().st_size > 0
+               for name in ("model.bin", "tokenizer.json")):
+            return dest
+    return None
+
+
 def local_dir_for(model_id: str, base: Path) -> Path:
     """HF repo id → `local_dir` 实体目录名（与 fetch_model 的命名一致）。"""
     return base / model_id.replace("/", "__")
 
 
 def ensure_windows_no_symlinks() -> bool:
-    """Windows 上默认禁用 HF 符号链接（首次下载写实体文件）。返回是否由本次注入。"""
+    """Windows 上默认禁用 HF 符号链接（首次下载写实体文件）。返回是否由本次注入。
+
+    显式设过则不覆盖 —— **包括显式空串 `""`**（r2：`huggingface_hub` 1.31.0 对
+    空串同样按「用户显式关闭禁用」处理，且真值判断会把 `""` 误改写为 `1`）。
+    必须在任何 `huggingface_hub` / `transformers` 导入**之前**调用：Hub 在模块
+    导入时即固化符号链接常量，事后设置无效。
+    """
     if os.name != "nt":
         return False
-    if os.environ.get("HF_HUB_DISABLE_SYMLINKS"):
+    if "HF_HUB_DISABLE_SYMLINKS" in os.environ:
         return False
     os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
     return True

@@ -20,6 +20,7 @@ from unittest import mock
 
 
 SCRIPTS_WIN = Path(__file__).resolve().parents[1] / "脚本_win"
+DEPLOY_DIR = Path(__file__).resolve().parents[1] / "部署"
 
 
 def load_by_path(path: Path, name: str):
@@ -147,6 +148,13 @@ class WindowsSymlinkDefaultTests(unittest.TestCase):
              mock.patch.object(self.module.os, "name", "nt"):
             self.assertFalse(self.module.ensure_windows_no_symlinks())
             self.assertEqual(os.environ["HF_HUB_DISABLE_SYMLINKS"], "0")
+
+    def test_explicit_empty_string_is_not_overwritten(self):
+        """r2：真值判断会把显式空串 `""` 误改写成 `1`——必须原样保留。"""
+        with mock.patch.dict(os.environ, clean_env(HF_HUB_DISABLE_SYMLINKS=""), clear=True), \
+             mock.patch.object(self.module.os, "name", "nt"):
+            self.assertFalse(self.module.ensure_windows_no_symlinks())
+            self.assertEqual(os.environ["HF_HUB_DISABLE_SYMLINKS"], "")
 
     def test_non_windows_is_untouched(self):
         with mock.patch.dict(os.environ, clean_env(), clear=True), \
@@ -396,6 +404,393 @@ class TranscriberModelRootTests(unittest.TestCase):
         hub = ModuleType("huggingface_hub")
         hub.snapshot_download = snapshot_download
         return hub
+
+
+class R2ModelDirsTests(unittest.TestCase):
+    """FIX-01 r2：asr_model_dirs 把「可写下载目录」与「读取候选」分开。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.ws = self.root / "工作区"
+        (self.ws / "管线设置").mkdir(parents=True)
+        self.models = self.root / "权重根 O'Brien"      # 含撇号：路径健壮性一并覆盖
+        self.models.mkdir()
+        (self.ws / "管线设置" / "config.local.json").write_text(
+            json.dumps({"models_root": str(self.models)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # 在 skill 旧位置复制 model_paths.py（fake_skill 布局）
+        self.skill = (self.ws / ".workbuddy" / "skills" / "kbcg-xgz-win-workbuddy")
+        (self.skill / "脚本_win").mkdir(parents=True)
+        shutil.copy2(SCRIPTS_WIN / "model_paths.py",
+                     self.skill / "脚本_win" / "model_paths.py")
+        self.module = load_by_path(self.skill / "脚本_win" / "model_paths.py",
+                                   "model_paths_r2")
+
+    def test_models_root_gives_download_dir_and_legacy_candidate(self):
+        with mock.patch.dict(os.environ, clean_env(), clear=True):
+            download_dir, candidates, source = self.module.asr_model_dirs()
+        self.assertEqual(download_dir, self.models / "asr")
+        self.assertEqual(candidates, [self.models / "asr", self.module.legacy_asr_root()])
+        self.assertIn("models_root", source)
+
+    def test_no_models_root_writes_and_reads_legacy(self):
+        (self.ws / "管线设置" / "config.local.json").unlink()
+        with mock.patch.dict(os.environ, clean_env(), clear=True):
+            download_dir, candidates, source = self.module.asr_model_dirs()
+        legacy = self.module.legacy_asr_root()
+        self.assertEqual(download_dir, legacy)
+        self.assertEqual(candidates, [legacy, legacy])
+        self.assertIn("既读也写", source)
+
+    def test_explicit_argument_is_both_download_and_only_candidate(self):
+        explicit = self.root / "显式 asr 目录"
+        with mock.patch.dict(os.environ, clean_env(), clear=True):
+            download_dir, candidates, _source = self.module.asr_model_dirs(explicit)
+        self.assertEqual(download_dir, explicit)
+        self.assertEqual(candidates, [explicit])
+
+
+class OfflineLegacyWeightsTests(unittest.TestCase):
+    """FIX-01 r2 核心场景：新 models_root 为空 + 旧目录有完整权重 + HF_HUB_OFFLINE=1
+    —— 必须直接命中旧权重启动，不联网、不把只读旧目录当 local_dir 写。"""
+
+    MODEL = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.new_dir = self.root / "新 asr"          # 空：models_root 解析结果
+        self.new_dir.mkdir(parents=True)
+        self.legacy = self.root / "旧 asr O'Brien"   # 完整权重的只读旧目录
+        dest = self.legacy / self.MODEL.replace("/", "__")
+        dest.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (dest / name).write_bytes(b"x")
+        self.dest = dest
+        self.module = load_by_path(SCRIPTS_WIN / "转写_faster_whisper.py",
+                                   "transcriber_r2_offline")
+
+    def test_offline_hits_legacy_weights_without_download(self):
+        calls: list = []
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = lambda **kw: calls.append(kw)   # 一旦被调即失败
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=True), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            got = self.module.fetch_model(self.MODEL, self.new_dir, offline=True,
+                                          read_candidates=[self.new_dir, self.legacy])
+        self.assertEqual(got, self.dest)                 # 命中旧目录的权重
+        self.assertEqual(calls, [])                      # 零联网/零下载
+        self.assertIn("模型已就位", err.getvalue())
+
+    def test_read_candidates_none_keeps_r1_behavior(self):
+        """read_candidates=None → 视为 [model_root]（r1 兼容：新目录有权重即用）。"""
+        dest_new = self.new_dir / self.MODEL.replace("/", "__")
+        dest_new.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (dest_new / name).write_bytes(b"x")
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = lambda **kw: None
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False), \
+             contextlib.redirect_stderr(io.StringIO()):
+            got = self.module.fetch_model(self.MODEL, self.new_dir, offline=True)
+        self.assertEqual(got, dest_new)
+
+
+class CudaDllOrderTests(unittest.TestCase):
+    """FIX-02 r2：DLL 预置必须发生在任何 faster_whisper / ctranslate2 导入之前；
+    CUDA 路径缺 cublas64_12.dll 时非零退出（SystemExit），不再「预置成功」式继续。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.module = load_by_path(SCRIPTS_WIN / "转写_faster_whisper.py",
+                                   "transcriber_r2_dll")
+
+    def _fake_torch_pkg(self, tmp_site: Path, with_cublas: bool):
+        """建一个假 torch 包（spec 可被 importlib.util.find_spec 找到）。"""
+        pkg = tmp_site / "torch"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        lib = pkg / "lib"
+        lib.mkdir()
+        if with_cublas:
+            (lib / "cublas64_12.dll").write_bytes(b"MZ")
+        return tmp_site
+
+    def test_main_calls_prepare_before_faster_whisper_import(self):
+        """main() 源码顺序契约：prepare_cuda_dll_path 行号必须早于 import faster_whisper。"""
+        import inspect
+        src = inspect.getsource(self.module.main)
+        prep = src.index("prepare_cuda_dll_path(")
+        imp = src.index("from faster_whisper import WhisperModel")
+        self.assertLess(prep, imp, "DLL 预置必须排在 import faster_whisper 之前")
+        fetch = src.index("fetch_model(")
+        self.assertLess(prep, fetch, "DLL 预置必须排在权重下载之前")
+
+    def test_cuda_missing_cublas_exits_nonzero(self):
+        site = self._fake_torch_pkg(self.root / "site1", with_cublas=False)
+        sys.modules.pop("torch", None)
+        try:
+            with mock.patch.dict(sys.modules, {}), \
+                 mock.patch.object(sys, "path", [str(site), *sys.path]):
+                import importlib.util
+                # find_spec 需要从我们的假 site 找到 torch
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.module.prepare_cuda_dll_path("cuda")
+            self.assertNotEqual(ctx.exception.code, 0)
+        finally:
+            sys.modules.pop("torch", None)
+
+    def test_cuda_with_cublas_prepends_path(self):
+        site = self._fake_torch_pkg(self.root / "site2", with_cublas=True)
+        sys.modules.pop("torch", None)
+        saved_path = os.environ.get("PATH", "")
+        try:
+            with mock.patch.dict(os.environ, {"PATH": saved_path}):
+                out = io.StringIO()
+                with contextlib.redirect_stderr(out):
+                    self.module.prepare_cuda_dll_path("cuda")   # 不抛即通过
+                self.assertIn("CUDA DLL 路径已预置", out.getvalue())
+        finally:
+            os.environ["PATH"] = saved_path
+
+    def test_cpu_device_skips_dll_prep_entirely(self):
+        """--device cpu：判定函数直接返回 False（不预置、不探测，老机器零变化）。"""
+        self.assertFalse(self.module._cuda_needs_dll_prep("cpu"))
+        self.assertTrue(self.module._cuda_needs_dll_prep("cuda"))
+        self.assertTrue(self.module._cuda_needs_dll_prep("auto"))
+
+
+class BootstrapNoSourceStringPathsTests(unittest.TestCase):
+    """FIX-01 r2：bootstrap 子进程传路径必须经 argv / 环境变量，
+    绝不拼进 Python 源码字符串（含撇号路径会 SyntaxError）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        # 影子 skill：bootstrap 依赖 脚本_win/model_paths.py 与 SKILL.md
+        self.skill = self.root / "skill O'Brien"          # 整条链含撇号
+        (self.skill / "脚本_win").mkdir(parents=True)
+        shutil.copy2(SCRIPTS_WIN / "model_paths.py",
+                     self.skill / "脚本_win" / "model_paths.py")
+        (self.skill / "SKILL.md").write_text("# stub", encoding="utf-8")
+        (self.skill / "部署").mkdir()
+        shutil.copy2(DEPLOY_DIR / "bootstrap.py", self.skill / "部署" / "bootstrap.py")
+        shutil.copy2(DEPLOY_DIR / "prefetch_weights.py",
+                     self.skill / "部署" / "prefetch_weights.py")
+        self.module = load_by_path(self.skill / "部署" / "bootstrap.py",
+                                   "bootstrap_r2")
+
+    def test_step_models_runs_subprocess_with_argv_paths(self):
+        """含撇号根目录下，ASR 预拉子进程命令必须是 [python, prefetch_weights.py,
+        --repo, …, --download-dir, …]——argv 形态，而非 -c 源码字符串。"""
+        captured: list = []
+
+        def fake_run_capture(cmd, *, env=None, cwd=None):
+            captured.append(cmd)
+            return 0, "Fetched: <path>"
+
+        fake_py = self.root / "fake python O'Brien.exe"
+        fake_py.write_bytes(b"")
+        self.module.DRY_RUN = False
+        with mock.patch.object(self.module, "run_capture", side_effect=fake_run_capture), \
+             mock.patch.object(self.module, "confirm", return_value=True), \
+             mock.patch.dict(os.environ, clean_env(), clear=True), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            self.module.step_models(skip=False, python=fake_py,
+                                     models_root_arg=str(self.root / "根'目录"))
+        self.module.DRY_RUN = False
+        self.assertTrue(captured, "应当调起 ASR 预拉子进程")
+        cmd = captured[0]
+        self.assertIn("prefetch_weights.py", str(cmd[1]))
+        self.assertNotIn("-c", cmd[1:3])   # 不再用 python -c <源码字符串>
+        self.assertIn("--download-dir", cmd)
+        self.assertIn("--repo", cmd)
+
+    def test_bootstrap_source_has_no_fstring_python_literal(self):
+        """bootstrap.py 源码不得再出现把路径拼进 Python 字符串字面量的 -c 调用。"""
+        import re
+        src = (self.skill / "部署" / "bootstrap.py").read_text(encoding="utf-8")
+        code_only = "\n".join(          # 剔除注释行（注释里引用 r1 反例会自匹配）
+            line for line in src.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("Path(r'{", code_only,
+                         "r1 的单引号 f-string 路径拼接必须清零")
+        self.assertNotIn('python", "-c"', code_only,
+                         "python -c <拼路径源码> 必须清零（一律走 prefetch_weights.py argv）")
+
+
+class PrefetchWeightsToolTests(unittest.TestCase):
+    """FIX-01/03 r2：预取工具本身——argv 传参、两类权重口径。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.module = load_by_path(DEPLOY_DIR / "prefetch_weights.py",
+                                   "prefetch_r2")
+
+    def test_asr_requires_download_dir(self):
+        with self.assertRaises(SystemExit):
+            self.module.main(["--repo", "large-v3-turbo", "--kind", "asr"])
+
+    def test_asr_argv_paths_flow_into_fetch_model(self):
+        download_dir = self.root / "下载 asr O'Brien"
+        seen: dict = {}
+
+        def fake_fetch(repo, dl, offline, read_candidates=None):
+            seen.update(repo=repo, dl=dl, offline=offline, cands=read_candidates)
+            return Path(dl) / "dest"
+
+        fake_fw = SimpleNamespace(fetch_model=fake_fetch)
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, {"转写_faster_whisper": fake_fw}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False), \
+             contextlib.redirect_stdout(out):
+            rc = self.module.main(["--repo", "a/b", "--kind", "asr",
+                                   "--download-dir", str(download_dir),
+                                   "--read-candidate=" + str(self.root / "候选1")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(Path(seen["dl"]), download_dir)
+        self.assertEqual(seen["repo"], "a/b")
+        self.assertEqual([Path(c) for c in seen["cands"]], [self.root / "候选1"])
+        self.assertIn("Fetched:", out.getvalue())
+
+    def test_aligner_none_snapshot_hard_fails(self):
+        fake_aligner = SimpleNamespace(fetch_snapshot=lambda repo, dl: None)
+        with mock.patch.dict(sys.modules, {"aligner_win": fake_aligner}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            with self.assertRaises(SystemExit):
+                self.module.main(["--repo", "Q/x", "--kind", "aligner",
+                                  "--download-dir", str(self.root / "实体目录")])
+
+
+class HubImportOrderTests(unittest.TestCase):
+    """FIX-03 r2：三个入口模块的导入时序——ensure_windows_no_symlinks 必须
+    出现在任何 transformers / huggingface_hub / faster_whisper 导入之前。"""
+
+    def _assert_order(self, path: Path, marker_call: str):
+        """只看**真实代码行**：跳过文档字符串/注释里的提及（以 from/import 开头）。"""
+        import re
+        src = path.read_text(encoding="utf-8")
+        call = src.index(marker_call)
+        first_import = len(src)
+        for m in re.finditer(r'^[ \t]*(?:from (?:transformers|huggingface_hub|faster_whisper)'
+                             r'|import (?:transformers|huggingface_hub|faster_whisper))',
+                             src, re.M):
+            first_import = min(first_import, m.start())
+        self.assertLess(call, first_import,
+                        f"{path.name}: {marker_call} 必须早于任何 Hub/Transformers 导入")
+
+    def test_transcriber_sets_env_before_any_hub_import(self):
+        self._assert_order(SCRIPTS_WIN / "转写_faster_whisper.py",
+                           "model_paths.ensure_windows_no_symlinks()")
+
+    def test_aligner_sets_env_before_any_hub_import(self):
+        self._assert_order(SCRIPTS_WIN / "aligner_win.py",
+                           "model_paths.ensure_windows_no_symlinks()")
+
+    def test_bootstrap_sets_env_before_any_hub_import(self):
+        self._assert_order(DEPLOY_DIR / "bootstrap.py",
+                           "model_paths.ensure_windows_no_symlinks()")
+
+    def test_prefetch_sets_env_before_any_hub_import(self):
+        self._assert_order(DEPLOY_DIR / "prefetch_weights.py",
+                           "model_paths.ensure_windows_no_symlinks()")
+
+
+class FetchSnapshotHardFailTests(unittest.TestCase):
+    """FIX-03 r2：显式 local_dir 不完整 → 硬失败；未显式 → 保持 r1 回退语义。"""
+
+    MODEL = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.mirror = self.root / "对齐器 实体 O'Brien"
+        self.module = load_by_path(SCRIPTS_WIN / "aligner_win.py",
+                                   "aligner_r2_hardfail")
+
+    def _hub(self, calls, *, complete_after_download: bool):
+        def snapshot_download(**kwargs):
+            calls.append(kwargs)
+            if complete_after_download:
+                self.mirror.mkdir(parents=True, exist_ok=True)
+                for name in self.module._REQUIRED_SNAPSHOT_FILES:
+                    (self.mirror / name).write_bytes(b"x")
+
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = snapshot_download
+        return hub
+
+    def test_incomplete_mirror_after_download_raises(self):
+        calls: list = []
+        with mock.patch.dict(sys.modules,
+                             {"huggingface_hub": self._hub(calls, complete_after_download=False)}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "不完整"):
+                self.module.fetch_snapshot(self.MODEL, self.mirror)
+
+    def test_zero_byte_file_after_download_raises(self):
+        calls: list = []
+        mirror = self.mirror
+        mirror.mkdir(parents=True)
+        for name in self.module._REQUIRED_SNAPSHOT_FILES:
+            (mirror / name).write_bytes(b"" if name == "model.safetensors" else b"x")
+
+        def snapshot_download(**kwargs):
+            calls.append(kwargs)
+
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = snapshot_download
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "不完整"):
+                self.module.fetch_snapshot(self.MODEL, mirror)
+
+    def test_download_exception_with_local_dir_raises(self):
+        def boom(**kwargs):
+            raise OSError("disk full")
+
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = boom
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "硬失败|不可用"):
+                self.module.fetch_snapshot(self.MODEL, self.mirror)
+
+    def test_download_exception_without_local_dir_still_returns_none(self):
+        """未显式给 local_dir（老 HF 缓存路径）：保持 r1 回退语义，不硬失败。"""
+        def boom(**kwargs):
+            raise OSError("network down")
+
+        hub = ModuleType("huggingface_hub")
+        hub.snapshot_download = boom
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \
+             mock.patch.object(self.module.model_paths, "ensure_windows_no_symlinks",
+                               return_value=False), \
+             contextlib.redirect_stderr(err):
+            got = self.module.fetch_snapshot(self.MODEL)
+        self.assertIsNone(got)
+        self.assertIn("回退", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ Qwen 对 CJK 天然逐字 tokenize；调用方显式加空格后各语种字符�
   GPU 提速有限，而 torch cu126 构建在 sm_120 上必然回退）。不设置则维持 KBCG-01 自动探测。
 - `KBCG_ALIGNER_MODEL_DIR=<绝对路径>`：首次下载改为 `snapshot_download(local_dir=…)`
   实体复制到该目录，不碰 HF 缓存、不建符号链接；不设置则沿用 HF 缓存（老机器零变化）。
+  r2：显式指定该目录时，下载失败或下载后关键文件缺失/0 字节会**明确报错**，
+  不再静默回落 repo ID 缓存（无静默失败红线）。
 """
 from __future__ import annotations
 
@@ -47,6 +49,11 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:      # 被 p1a2 / 测试按文件路径 import 时也能找到同目录模块
     sys.path.insert(0, str(_HERE))
 import model_paths  # noqa: E402
+
+# FIX-03 r2：huggingface_hub 1.31.0 在**导入时**即固化符号链接常量（transformers
+# 也会连带导入 Hub），事后设置无效。本模块的导入链里 transformers / Hub 都可能被
+# 触发（`from transformers import AutoModelForTokenClassification` 等），所以必须在
+# 模块顶部、任何 transformers / huggingface_hub 导入之前就位。
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 
@@ -129,14 +136,20 @@ def _snapshot_complete(path: Path) -> bool:
 
 
 def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
-    """首次下载对齐器权重。
+    """首次下载对齐器权重（KBCG-FIX-03 r2）。
 
     Windows 未开开发者模式时 `snapshot_download` 建符号链接会报 `WinError 1314`，
-    故默认注入 `HF_HUB_DISABLE_SYMLINKS=1`（已显式设置过则不覆盖）。给了 `local_dir`
+    故默认注入 `HF_HUB_DISABLE_SYMLINKS=1`（已显式设置过——**包括空串**——则不
+    覆盖；模块顶部已保证在任何 Hub/Transformers 导入之前生效）。给了 `local_dir`
     就走实体复制（不碰 HF 缓存），否则仍按原行为落 HF 缓存，老机器零变化。
 
-    下载失败不抛栈：返回 None，由调用方沿用「直接把 repo id 交给 from_pretrained」
-    的原路径，保持既有失败语义。
+    r2 失败语义（无静默失败红线）：
+    - **显式给了 local_dir**：下载抛异常、或下载后关键文件缺失/0 字节 →
+      `raise RuntimeError`（明确报错），**绝不**静默返回 None 改走 repo ID 缓存
+      ——用户显式指定的落点不可用时，静默换地方会让人以为权重在自己指定的目录。
+    - **未给 local_dir**（走 HF 缓存的老路径）：下载失败仍返回 None、由调用方
+      沿用「直接把 repo id 交给 from_pretrained」的原路径，保持 r1 语义
+      （老机器零变化）。
     """
     model_paths.ensure_windows_no_symlinks()
     try:
@@ -145,10 +158,26 @@ def fetch_snapshot(model_id: str, local_dir: Path | None = None) -> str | None:
         if local_dir is not None:
             print(f"下载对齐器权重 {model_id} → {local_dir}（实体复制，不走符号链接）")
             snapshot_download(repo_id=model_id, local_dir=str(local_dir))
-            return str(local_dir) if _snapshot_complete(local_dir) else None
+            if not _snapshot_complete(local_dir):
+                missing = [name for name in _REQUIRED_SNAPSHOT_FILES
+                           if not ((local_dir / name).is_file()
+                                   and (local_dir / name).stat().st_size > 0)]
+                raise RuntimeError(
+                    f"⛔ {ENV_MODEL_DIR} 实体目录下载后不完整（缺 {missing}）："
+                    f"{local_dir}\n"
+                    "   删除该目录后重跑；不要相信「下载完成」的旧目录。"
+                )
+            return str(local_dir)
         snapshot_download(repo_id=model_id)
         return local_snapshot(model_id)
     except Exception as exc:  # noqa: BLE001
+        if local_dir is not None:
+            raise RuntimeError(
+                f"⛔ 对齐器权重下载到实体目录失败（{type(exc).__name__}: {exc}）："
+                f"{local_dir}\n"
+                "   显式指定的 KBCG_ALIGNER_MODEL_DIR 不可用时按契约硬失败，"
+                "不静默改走 HF 缓存。"
+            ) from exc
         print(f"⚠ 对齐器权重下载未完成（{type(exc).__name__}: {exc}），"
               f"回退到直接按 repo id 加载", file=sys.stderr)
         return None
