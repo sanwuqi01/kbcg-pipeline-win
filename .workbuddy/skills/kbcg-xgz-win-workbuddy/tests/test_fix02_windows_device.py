@@ -25,7 +25,8 @@ class WindowsDeviceEntryTests(unittest.TestCase):
         self.model_root = self.root / "models"
         self.model = self.model_root / "test__model"
         self.model.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json",
+                     "preprocessor_config.json"):
             (self.model / name).write_bytes(b"complete")
         self.output = self.root / "output"
         self.log = self.root / "imports.log"

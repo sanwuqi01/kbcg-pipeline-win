@@ -63,7 +63,7 @@ DEFAULT_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 ENV_DEVICE = "KBCG_ALIGNER_DEVICE"
 #: 首次下载落地目录（KBCG-FIX-03）：设为绝对路径即按 local_dir 实体复制，
 #: 不用 HF 缓存与符号链接。不设则沿用 HF 缓存（老机器零变化）。
-ENV_MODEL_DIR = "KBCG_ALIGNER_MODEL_DIR"
+ENV_MODEL_DIR = model_paths.ENV_ALIGNER_MODEL_DIR
 
 # 判断"本地快照可用"必须存在的文件。缺任何一个都算不完整，宁可联网重取。
 # 2026-09-14 实测：本机 HF 缓存里 snapshot 是**实体文件**（Windows 上
@@ -111,18 +111,6 @@ def local_snapshot(model_id: str) -> str | None:
         ):
             return str(snap)
     return None
-
-
-def _mirror_dir() -> Path | None:
-    """`KBCG_ALIGNER_MODEL_DIR` 指定的实体目录；未设置或非法则 None（沿用 HF 缓存）。"""
-    raw = os.environ.get(ENV_MODEL_DIR)
-    if raw is None or not raw.strip():
-        return None
-    path = Path(raw.strip()).expanduser()
-    if not path.is_absolute():
-        print(f"⚠ {ENV_MODEL_DIR} 必须是绝对路径，已忽略：{raw}", file=sys.stderr)
-        return None
-    return path
 
 
 def _snapshot_complete(path: Path) -> bool:
@@ -353,7 +341,7 @@ class Qwen3ForcedAligner:
                 self._dtype = torch.bfloat16 if major >= 8 else torch.float16
 
         # 离线优先：本地有完整快照就不再向 Hub 发任何请求。
-        mirror = _mirror_dir()
+        mirror = model_paths.resolve_aligner_model_dir()
         source = local_snapshot(self.model_id)
         if source is None and mirror is not None and _snapshot_complete(mirror):
             # KBCG-FIX-03：指定了实体目录且已完整就位，直接当本地快照用（零联网）。

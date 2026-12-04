@@ -82,15 +82,6 @@ import model_paths  # noqa: E402
 if model_paths.ensure_windows_no_symlinks():
     print("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1）", file=sys.stderr)
 
-# allow_patterns：只取 CT2 推理真正需要的文件（faster-whisper 同款清单）
-_ALLOW = [
-    "config.json",
-    "model.bin",
-    "tokenizer.json",
-    "vocabulary.*",
-    "preprocessor_config.json",
-]
-
 
 def eprint(*a) -> None:
     print(*a, file=sys.stderr, flush=True)
@@ -125,9 +116,8 @@ def fetch_model(model_id: str, model_root: Path, offline: bool,
     KBCG-FIX-01 r2 语义：
     - `model_root` 是**可写下载目录**（`local_dir` 唯一落点）；
     - `read_candidates` 是**读取候选顺序**（先查新 `models_root`，若为空再只读
-      检查旧 `<skill>/模型/asr`）——任一候选已有完整权重（config.json、
-      model.bin、tokenizer.json 均非零字节）就直接用；`HF_HUB_OFFLINE=1` 时尤其
-      关键：旧机器上旧权重照样能启动。`None` 时视为 `[model_root]`（r1 兼容）。
+      检查旧 `<skill>/模型/asr`）——任一候选已有完整权重（所有必需文件均非零字节）
+      就直接用，离线也可启动。`None` 时视为 `[model_root]`（r1 兼容）。
     """
     from huggingface_hub import snapshot_download
 
@@ -146,7 +136,7 @@ def fetch_model(model_id: str, model_root: Path, offline: bool,
     snapshot_download(
         repo_id=repo,
         local_dir=str(dest),          # local_dir 走真实复制，不建 symlink
-        allow_patterns=_ALLOW,
+        allow_patterns=model_paths.ASR_REQUIRED_PATTERNS,
         local_files_only=offline,
     )
     missing = model_paths.incomplete_asr_files(dest)

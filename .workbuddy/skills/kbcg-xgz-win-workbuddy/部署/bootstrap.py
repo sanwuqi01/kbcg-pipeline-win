@@ -450,10 +450,10 @@ def step_models(skip: bool, python: Path | None, models_root_arg: str | None) ->
     # FIX-03 r2：显式设置了 KBCG_ALIGNER_MODEL_DIR 时，预拉必须同步走 local_dir
     # 实体复制（与 aligner_win.py 共用逻辑），否则安装时落 HF 缓存、运行时读实体
     # 目录，又是两份 1.8 GB。实体目录下载后不完整 → 明确 fail（不静默回落 repo ID）。
-    mirror = os.environ.get("KBCG_ALIGNER_MODEL_DIR", "").strip()
+    mirror = model_paths.resolve_aligner_model_dir()
     cmd = [str(python), str(_HERE_BOOTSTRAP_FETCHER), "--kind", "aligner", "--repo", ALIGNER_MODEL_ID]
     if mirror:
-        cmd.extend(["--download-dir", mirror])
+        cmd.extend(["--download-dir", str(mirror)])
     if DRY_RUN:
         info(f"演练：将预拉对齐器，命令为 {subprocess.list2cmdline(cmd)}")
         return

@@ -21,6 +21,7 @@ from unittest import mock
 
 SCRIPTS_WIN = Path(__file__).resolve().parents[1] / "脚本_win"
 DEPLOY_DIR = Path(__file__).resolve().parents[1] / "部署"
+ASR_FILES = json.loads((DEPLOY_DIR / "环境契约.json").read_text(encoding="utf-8"))["models"]["asr"]["required_files"]
 
 
 def load_by_path(path: Path, name: str):
@@ -322,10 +323,15 @@ class AlignerSnapshotDownloadTests(unittest.TestCase):
                 self.module.Qwen3ForcedAligner(device="cpu")._ensure_loaded()
 
     def test_relative_mirror_is_ignored_with_warning(self):
-        err = io.StringIO()
-        with mock.patch.dict(os.environ, clean_env(**{self.module.ENV_MODEL_DIR: "相对/路径"}),
-                             clear=True), contextlib.redirect_stderr(err):
-            self.assertIsNone(self.module._mirror_dir())
+        torch, _ = fake_torch()
+        transformers, _ = fake_transformers()
+        with mock.patch.dict(os.environ, clean_env(KBCG_ALIGNER_MODEL_DIR="相对/路径"), clear=True), \
+             mock.patch.dict(sys.modules, {"torch": torch, "transformers": transformers}), \
+             mock.patch.object(self.module, "local_snapshot", return_value=None), \
+             mock.patch.object(self.module, "fetch_snapshot", return_value="hf-cache") as fetch, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.module.Qwen3ForcedAligner(device="cpu")._ensure_loaded()
+        fetch.assert_called_once_with(self.MODEL, None)
         self.assertIn("必须是绝对路径", err.getvalue())
 
 
@@ -357,7 +363,7 @@ class TranscriberModelRootTests(unittest.TestCase):
         def snapshot_download(**kwargs):
             calls.append(kwargs)
             dest.mkdir(parents=True, exist_ok=True)
-            for name in ("config.json", "model.bin", "tokenizer.json"):
+            for name in ASR_FILES:
                 (dest / name).write_bytes(b"x")
 
         hub = ModuleType("huggingface_hub")
@@ -375,7 +381,7 @@ class TranscriberModelRootTests(unittest.TestCase):
         model_root = self.root / "模型" / "asr"
         dest = model_root / self.MODEL.replace("/", "__")
         dest.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest / name).write_bytes(b"x")
         calls: list = []
         with mock.patch.dict(sys.modules, {"huggingface_hub": self._hub(calls)}), \
@@ -388,9 +394,9 @@ class TranscriberModelRootTests(unittest.TestCase):
         model_root = self.root / "模型" / "asr"
         dest = model_root / self.MODEL.replace("/", "__")
         dest.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest / name).write_bytes(b"x")
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             with self.subTest(name=name):
                 (dest / name).write_bytes(b"")
                 calls = []
@@ -473,7 +479,7 @@ class OfflineLegacyWeightsTests(unittest.TestCase):
         self.legacy = self.root / "旧 asr O'Brien"   # 完整权重的只读旧目录
         dest = self.legacy / self.MODEL.replace("/", "__")
         dest.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest / name).write_bytes(b"x")
         self.dest = dest
         self.module = load_by_path(SCRIPTS_WIN / "转写_faster_whisper.py",
@@ -493,11 +499,38 @@ class OfflineLegacyWeightsTests(unittest.TestCase):
         self.assertEqual(calls, [])                      # 零联网/零下载
         self.assertIn("模型已就位", err.getvalue())
 
+    def test_incomplete_new_preprocessor_falls_back_offline(self):
+        paths = self.module.model_paths
+        new = shutil.copytree(self.dest, self.new_dir / self.dest.name)
+        config = new / "preprocessor_config.json"
+        hub = SimpleNamespace(snapshot_download=mock.Mock(side_effect=AssertionError("触发了下载")))
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+            for state in ("empty", "missing"):
+                with self.subTest(state=state):
+                    if state == "empty":
+                        config.write_bytes(b"")
+                    else:
+                        config.unlink()
+                    self.assertEqual(paths.incomplete_asr_files(new), [config.name])
+                    self.assertFalse(paths.is_complete_asr_dir(new))
+                    got = self.module.fetch_model(self.MODEL, self.new_dir, offline=True,
+                                                  read_candidates=[self.new_dir, self.legacy])
+                    self.assertEqual(got, self.dest)
+        hub.snapshot_download.assert_not_called()
+
+    def test_vocabulary_pattern_requires_a_nonempty_file(self):
+        paths = self.module.model_paths
+        vocab = self.dest / "vocabulary.json"
+        vocab.unlink()
+        self.assertEqual(paths.incomplete_asr_files(self.dest), ["vocabulary.*"])
+        (self.dest / "vocabulary.txt").write_bytes(b"x")
+        self.assertTrue(paths.is_complete_asr_dir(self.dest))
+
     def test_read_candidates_none_keeps_r1_behavior(self):
         """read_candidates=None → 视为 [model_root]（r1 兼容：新目录有权重即用）。"""
         dest_new = self.new_dir / self.MODEL.replace("/", "__")
         dest_new.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest_new / name).write_bytes(b"x")
         hub = ModuleType("huggingface_hub")
         hub.snapshot_download = lambda **kw: None
@@ -620,7 +653,7 @@ class BootstrapPrefetchTests(unittest.TestCase):
     def write_asr(self, base):
         dest = self.module.model_paths.local_dir_for(self.module.ASR_REPO_ID, base)
         dest.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest / name).write_bytes(b"x")
         return dest
 
@@ -634,7 +667,7 @@ class BootstrapPrefetchTests(unittest.TestCase):
             "    if repo_id.startswith('Qwen/'):\n"
             "        names.extend(['model.safetensors', 'processor_config.json'])\n"
             "    else:\n"
-            "        names.append('model.bin')\n"
+            "        names.extend(['model.bin', 'vocabulary.json', 'preprocessor_config.json'])\n"
             "    for name in names:\n"
             "        (dest / name).write_bytes(b'x')\n", encoding="utf-8")
         out = self.step()
@@ -660,6 +693,17 @@ class BootstrapPrefetchTests(unittest.TestCase):
         out = self.step()
         self.assertEqual(self.module.FAILURES, [], out)
         self.assertIn("不阻塞", out)
+
+    def test_relative_aligner_dir_is_ignored_when_launching_prefetch(self):
+        self.write_asr(self.models / "asr")
+        os.environ["KBCG_ALIGNER_MODEL_DIR"] = "相对/路径"
+        with mock.patch.object(self.module, "run_capture", return_value=(0, "SNAPSHOT=hf-cache")) as run, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            out = self.step()
+        run.assert_called_once()
+        self.assertNotIn("--download-dir", run.call_args.args[0])
+        self.assertIn("必须是绝对路径", err.getvalue())
+        self.assertIn("对齐器模型就位：hf-cache", out)
 
     def test_dry_run_cache_miss_starts_no_children(self):
         self.module.DRY_RUN = True
@@ -704,7 +748,7 @@ class PrefetchWeightsToolTests(unittest.TestCase):
         legacy = self.root / "旧目录"
         dest = legacy / "a__b"
         dest.mkdir(parents=True)
-        for name in ("config.json", "model.bin", "tokenizer.json"):
+        for name in ASR_FILES:
             (dest / name).write_bytes(b"x")
         hub = SimpleNamespace(snapshot_download=mock.Mock(side_effect=AssertionError("触发了下载")))
         with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), \

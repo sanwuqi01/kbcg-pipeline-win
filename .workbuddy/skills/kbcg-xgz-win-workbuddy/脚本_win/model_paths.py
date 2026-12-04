@@ -39,6 +39,11 @@ from pathlib import Path
 ENV_MODELS_ROOT = "KBCG_MODELS_ROOT"
 #: 显式指定 config.local.json 路径的环境变量；文件不存在时响亮失败，不静默降级
 ENV_CONFIG_LOCAL = "KBCG_CONFIG_LOCAL"
+ENV_ALIGNER_MODEL_DIR = "KBCG_ALIGNER_MODEL_DIR"
+#: CT2 下载和本地完整性校验共用的必需文件模式。
+ASR_REQUIRED_PATTERNS = [
+    "config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
+]
 #: 工作台部署契约里 models_root 下的 ASR 子目录名
 ASR_SUBDIR = "asr"
 #: 工作台 config.local.json 的相对位置
@@ -179,18 +184,24 @@ def asr_model_dirs(explicit=None, start: Path | None = None) -> tuple[Path, list
 def incomplete_asr_files(directory: Path) -> list[str]:
     """列出缺失或为空的 ASR 必需文件。空列表表示权重已就位。"""
     missing = []
-    for name in ("config.json", "model.bin", "tokenizer.json"):
-        path = directory / name
-        if not path.is_file() or path.stat().st_size == 0:
-            missing.append(name)
+    for pattern in ASR_REQUIRED_PATTERNS:
+        files = [path for path in directory.glob(pattern) if path.is_file()]
+        if files:
+            missing.extend(path.name for path in files if path.stat().st_size == 0)
+        else:
+            missing.append(pattern)
     return missing
+
+
+def is_complete_asr_dir(directory: Path) -> bool:
+    return not incomplete_asr_files(directory)
 
 
 def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | None:
     """按读取顺序返回首个完整的 ASR 权重目录。"""
     for base in candidates:
         dest = local_dir_for(model_id, base)
-        if not incomplete_asr_files(dest):
+        if is_complete_asr_dir(dest):
             return dest
     return None
 
@@ -198,6 +209,18 @@ def first_complete_model_dir(model_id: str, candidates: list[Path]) -> Path | No
 def local_dir_for(model_id: str, base: Path) -> Path:
     """HF repo id → `local_dir` 实体目录名（与 fetch_model 的命名一致）。"""
     return base / model_id.replace("/", "__")
+
+
+def resolve_aligner_model_dir() -> Path | None:
+    """解析对齐器实体目录。相对路径提示后忽略，与未设置时一样使用 HF 缓存。"""
+    raw = os.environ.get(ENV_ALIGNER_MODEL_DIR, "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        eprint(f"⚠ {ENV_ALIGNER_MODEL_DIR} 必须是绝对路径，已忽略：{raw}")
+        return None
+    return path
 
 
 def ensure_windows_no_symlinks() -> bool:
