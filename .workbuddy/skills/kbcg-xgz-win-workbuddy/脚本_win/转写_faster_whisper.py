@@ -238,7 +238,7 @@ def prepare_cuda_dll_path(device: str) -> bool:
         if hasattr(os, "add_dll_directory"):
             _cuda_dll_directory_handle = os.add_dll_directory(str(dll_dir))
         path_entries = os.environ.get("PATH", "").split(os.pathsep)
-        if str(dll_dir) not in path_entries:
+        if not from_path or str(dll_dir) not in path_entries:
             os.environ["PATH"] = str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
         if not from_path:
             eprint(f"CUDA DLL 路径已预置：{dll_dir}")

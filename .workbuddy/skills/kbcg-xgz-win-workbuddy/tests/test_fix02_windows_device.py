@@ -107,7 +107,7 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
         return lib
 
     def run_entry(self, device: str, *, expected_dll: Path | None = None,
-                  extra_path: Path | None = None):
+                  extra_path: Path | None = None, cwd: Path | None = None):
         env = os.environ.copy()
         env.update({
             "PYTHONPATH": os.pathsep.join((str(self.site), str(SCRIPT.parent))),
@@ -124,7 +124,8 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
             [sys.executable, "-S", str(self.runner), str(SCRIPT), str(self.media),
              "--outdir", str(self.output), "--model-root", str(self.model_root),
              "--offline", "--device", device],
-            env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            env=env, cwd=str(cwd) if cwd is not None else None,
+            capture_output=True, text=True, encoding="utf-8", check=False,
         )
 
     def events(self):
@@ -191,9 +192,10 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
         cuda_bin = self.root / "rel_cuda_bin"
         cuda_bin.mkdir()
         (cuda_bin / "cublas64_12.dll").write_bytes(b"MZ")
-        rel_entry = Path(os.path.relpath(cuda_bin, Path.cwd()))
+        rel_entry = Path("rel_cuda_bin")
         self.assertFalse(rel_entry.is_absolute())
-        result = self.run_entry("cuda", expected_dll=cuda_bin.resolve(), extra_path=rel_entry)
+        result = self.run_entry("cuda", expected_dll=cuda_bin.resolve(),
+                                extra_path=rel_entry, cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output_device(), ("cuda", "int8_float16"))
         self.assertEqual(self.events(),
