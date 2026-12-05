@@ -66,22 +66,33 @@
     "asr": {
       "id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
       "alias": "large-v3-turbo",
-      "how": "脚本_win/转写_faster_whisper.py 的 fetch_model()，snapshot_download(local_dir=...) 实体复制",
-      "lands_at": "<skill>/模型/asr/mobiuslabsgmbh__faster-whisper-large-v3-turbo/",
+      "how": "脚本_win/转写_faster_whisper.py 的 fetch_model()，snapshot_download(local_dir=...) 实体复制；落地目录由 脚本_win/model_paths.py 解析（r2：读取候选与可写下载目录分离，bootstrap 预拉经 部署/prefetch_weights.py 以 argv 传路径，杜绝路径拼进 Python 源码字符串）",
+      "lands_at": "<models_root>/asr/mobiuslabsgmbh__faster-whisper-large-v3-turbo/",
+      "models_root_from": "脚本_win/model_paths.py：--model-root（视作权重目录本身，老语义不变）> KBCG_MODELS_ROOT（根目录，落 <根>/asr）> 工作台 config.local.json 的 models_root（同上）> 旧位置 <skill>/模型/asr/（r2：读取候选——已有完整权重则离线直接命中不重下；也是无 models_root 时的可写下载目录，与 r1 前行为兼容）",
+      "why_outside_skill": "工作台按 commit sha 分目录缓存模块（.workbench/modules/kbcg/<sha>），权重若放在 skill 包内，每次升级模块都会换空目录并重下 1546 MB。",
       "size_mb": 1546,
-      "required_files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.json", "preprocessor_config.json"]
+      "required_files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.json", "preprocessor_config.json"],
+      "read_order_note": "r2：解析到 models_root 时先查新目录，为空则只读检查旧 <skill>/模型/asr 是否有完整权重（model.bin 与 tokenizer.json 非零字节）；HF_HUB_OFFLINE=1 下直接命中启动，不强制重下。下载只写「可写下载目录」，绝不写脏只读回退目录。"
     },
     "aligner": {
       "id": "Qwen/Qwen3-ForcedAligner-0.6B-hf",
-      "how": "HuggingFace 缓存（HF_HOME 或默认 ~/.cache/huggingface/hub）",
+      "how": "HuggingFace 缓存（HF_HOME 或默认 ~/.cache/huggingface/hub）；设 KBCG_ALIGNER_MODEL_DIR 时改为 snapshot_download(local_dir=…) 实体复制到该绝对目录（bootstrap.py 预拉同步尊重该变量，r2）；显式指定该目录且下载后关键文件缺失/0 字节时按契约硬失败，不静默回落 repo ID 缓存",
       "size_mb": 1830,
       "required_snapshot_files": ["config.json", "model.safetensors", "tokenizer.json", "processor_config.json"],
-      "gotcha": "HF 缓存在 Windows 上可能静默损坏：blobs/ 数据完好但 snapshots/<rev>/ 下是 0 字节空文件。不要急着重下，删掉空快照目录重新 snapshot_download 即可。"
+      "gotcha": "HF 缓存在 Windows 上可能静默损坏：blobs/ 数据完好但 snapshots/<rev>/ 下是 0 字节空文件。不要急着重下，删掉空快照目录重新 snapshot_download 即可。另：Windows 未开开发者模式时建符号链接会报 WinError 1314，脚本已在 Windows 上默认注入 HF_HUB_DISABLE_SYMLINKS=1。"
     },
     "vad": {
       "id": "silero-vad（随 pip 包 silero-vad 6.2.1 分发，首次调用可能拉权重）",
       "how": "load_silero_vad()"
     }
+  },
+
+  "runtime_switches": {
+    "comment": "可选开关，都不是钉死项；脚本里全部有显式默认值，未设置时行为与 KBCG-01 一致。",
+    "KBCG_ALIGNER_DEVICE": "设 cpu → 对齐器跳过全部 CUDA 探测直接用 CPU（工作台环境.cmd 已按此设置）；未设置则自动探测 + 单行回退。",
+    "KBCG_MODELS_ROOT": "覆盖权重落地根目录，优先级高于 config.local.json 的 models_root。注意：bootstrap --models-root 只给本次预拉进程设该值，运行时须写入 config.local.json.models_root 或 setx 持久化，否则会下载两份。",
+    "KBCG_ALIGNER_MODEL_DIR": "对齐器首次下载改为 snapshot_download(local_dir=…) 实体复制到该绝对路径，不碰 HF 缓存；bootstrap 预拉与其共用同一逻辑。实体目录下载后不完整/0 字节时硬失败（无静默失败红线），绝不静默改走 repo ID 缓存。",
+    "HF_HUB_DISABLE_SYMLINKS": "Windows 上由脚本在模块顶部（任何 huggingface_hub/transformers 导入之前——Hub 1.31.0 导入时固化该常量）默认注入 1；显式设过则不覆盖，包括显式空串 \"\"。"
   },
 
   "capcut_mate": {

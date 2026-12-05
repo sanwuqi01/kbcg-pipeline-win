@@ -30,7 +30,13 @@ Windows 上 MLX 不可用，改用 CTranslate2 版 faster-whisper 跑**同款权
 「`snapshots/<rev>/` 下文件退化成 0 字节空文件而 `blobs/` 完好」的 Windows 静默损坏
 （见 `03_Windows迁移分析/02_实测记录.md` D2 坑 A）。因此本脚本用
 `snapshot_download(local_dir=...)` 把模型**实体复制**到项目内目录，完全绕开
-symlink 机制，并自带尺寸校验。
+symlink 机制，并自带尺寸校验。首次下载还会在 Windows 上默认注入
+`HF_HUB_DISABLE_SYMLINKS=1`（未开开发者模式的机器建链接会报 `WinError 1314`）。
+
+**权重落在哪（KBCG-FIX-01）**：不再写死 `<skill>/模型/asr/` —— 工作台按 commit sha
+分目录缓存模块，升级一次模块就换一个空目录，权重全丢。现由 `脚本_win/model_paths.py`
+解析：`--model-root` > `KBCG_MODELS_ROOT` > 工作台 `config.local.json` 的
+`models_root`（落 `<models_root>/asr/`）> 旧 `<skill>/模型/asr/`（只读回退）。
 
 **CUDA 上的 Windows 坑**：CTranslate2 需要 `cublas64_12.dll`，但它不自带、本机也没装
 CUDA Toolkit，而该 DLL 其实在 `torch/lib/` 里。故 CUDA 设备下必须先
@@ -65,14 +71,16 @@ import sys
 import time
 from pathlib import Path
 
-# allow_patterns：只取 CT2 推理真正需要的文件（faster-whisper 同款清单）
-_ALLOW = [
-    "config.json",
-    "model.bin",
-    "tokenizer.json",
-    "vocabulary.*",
-    "preprocessor_config.json",
-]
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:      # 被 -c / 测试按文件路径 import 时也能找到同目录模块
+    sys.path.insert(0, str(_HERE))
+import model_paths  # noqa: E402
+
+# FIX-03 r2：huggingface_hub 1.31.0 在**导入时**即固化符号链接常量，事后设置无效；
+# 且下方 resolve_repo() 会在 fetch_model 之前触发 faster_whisper（连带 Hub）导入。
+# 必须在此处（任何 transformers / huggingface_hub / faster_whisper 导入之前）就位。
+if model_paths.ensure_windows_no_symlinks():
+    print("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1）", file=sys.stderr)
 
 
 def eprint(*a) -> None:
@@ -83,6 +91,9 @@ def resolve_repo(model_id: str) -> str:
     """把 'large-v3-turbo' 这类别名解析成 HF repo id；已是 repo id 则原样返回。
 
     用 faster-whisper 自己的映射表，避免我们自己维护一份会过期的别名表。
+    注意：`import faster_whisper.utils` 会连带 `import ctranslate2`（其包初始化
+    就加载 DLL）——所以 CUDA DLL 路径预置必须发生在调用本函数**之前**
+    （KBCG-FIX-02 r2，见 main() 里的调用顺序）。
     """
     if "/" in model_id:
         return model_id
@@ -98,45 +109,52 @@ def resolve_repo(model_id: str) -> str:
     return model_id
 
 
-def fetch_model(model_id: str, model_root: Path, offline: bool) -> Path:
-    """把模型实体复制到本地目录（不用 symlink），并校验文件尺寸非 0。"""
+def fetch_model(model_id: str, model_root: Path, offline: bool,
+                read_candidates: list[Path | str] | None = None) -> Path:
+    """把模型实体复制到本地目录（不用 symlink），并校验文件尺寸非 0。
+
+    KBCG-FIX-01 r2 语义：
+    - `model_root` 是**可写下载目录**（`local_dir` 唯一落点）；
+    - `read_candidates` 是**读取候选顺序**（先查新 `models_root`，若为空再只读
+      检查旧 `<skill>/模型/asr`）——任一候选已有完整权重（所有必需文件均非零字节）
+      就直接用，离线也可启动。`None` 时视为 `[model_root]`（r1 兼容）。
+    """
     from huggingface_hub import snapshot_download
 
+    if model_paths.ensure_windows_no_symlinks():
+        eprint("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1），模型按实体文件落盘")
+
     repo = resolve_repo(model_id)
-    safe = repo.replace("/", "__")
-    dest = model_root / safe
+    candidates = [Path(p) for p in read_candidates] if read_candidates else [model_root]
+    hit = model_paths.first_complete_model_dir(repo, candidates)
+    if hit is not None:
+        eprint(f"模型已就位：{hit}")
+        return hit
 
-    if dest.is_dir() and (dest / "model.bin").is_file() and (dest / "model.bin").stat().st_size > 0:
-        eprint(f"模型已就位：{dest}")
-    else:
-        eprint(f"拉取模型 {repo} → {dest}")
-        snapshot_download(
-            repo_id=repo,
-            local_dir=str(dest),          # local_dir 走真实复制，不建 symlink
-            allow_patterns=_ALLOW,
-            local_files_only=offline,
-        )
-
-    # 尺寸校验：本机踩过「缓存存在但文件是 0 字节」的坑，这里必须显式验
-    bad = [p.name for p in dest.rglob("*")
-           if p.is_file() and p.stat().st_size == 0]
-    if bad:
-        raise SystemExit(
-            f"⛔ 模型目录存在 0 字节文件：{bad}\n"
-            f"   {dest}\n"
-            "   删除该目录后重跑本脚本（不要相信「缓存已存在」）。"
-        )
-    missing = [n for n in ("config.json", "model.bin", "tokenizer.json")
-               if not (dest / n).is_file()]
+    dest = model_paths.local_dir_for(repo, model_root)
+    eprint(f"拉取模型 {repo} → {dest}")
+    snapshot_download(
+        repo_id=repo,
+        local_dir=str(dest),          # local_dir 走真实复制，不建 symlink
+        allow_patterns=model_paths.ASR_REQUIRED_PATTERNS,
+        local_files_only=offline,
+    )
+    missing = model_paths.incomplete_asr_files(dest, model_id=repo)
     if missing:
-        raise SystemExit(f"⛔ 模型目录缺文件 {missing}：{dest}")
+        raise SystemExit(f"⛔ ASR 必需文件缺失或为 0 字节 {missing}：{dest}")
     return dest
 
 
-def pick_device(requested: str) -> tuple[str, str]:
-    """返回 (device, compute_type)。GPU 上 int8_float16 兼顾显存与精度。"""
+def pick_device(requested: str, cuda_dll_ready: bool = True) -> tuple[str, str]:
+    """返回 (device, compute_type)。GPU 上 int8_float16 兼顾显存与精度。
+
+    ⚠ 不导入 faster_whisper / ctranslate2，只 import torch —— 但 KBCG-FIX-02 r2
+    把 DLL 预置挪到了 main() 里**调用本函数之前**，保证「先预置、后任何重导入」。
+    """
     if requested != "auto":
         return requested, ("int8_float16" if requested == "cuda" else "int8")
+    if not cuda_dll_ready:
+        return "cpu", "int8"
     try:
         import torch
         if torch.cuda.is_available():
@@ -146,43 +164,96 @@ def pick_device(requested: str) -> tuple[str, str]:
     return "cpu", "int8"
 
 
-def prepare_cuda_dll_path(device: str) -> None:
-    """把 torch 自带的 CUDA 运行库加进 Windows 的 DLL 搜索路径。
+def _cuda_needs_dll_prep(device: str) -> bool:
+    """是否需要预置 torch\\lib 的 CUDA DLL：显式 cuda 或自动选卡（还没探测）。
+
+    不 import 任何重模块。`--device cpu` 时不做（老机器零变化）。
+    """
+    return device == "cuda" or device == "auto"
+
+
+_cuda_dll_directory_handle = None
+
+
+def _find_dll_on_path(dll_name: str) -> Path | None:
+    """检查 PATH 中是否已存在指定的 Windows DLL（如独立 CUDA Toolkit 的 bin 目录）。"""
+    for raw in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry:
+            continue
+        candidate = Path(entry) / dll_name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def prepare_cuda_dll_path(device: str) -> bool:
+    """把 CUDA 运行库加进 Windows 的 DLL 搜索路径（KBCG-FIX-02 r2）。
 
     ═══ 为什么必须这么做（Windows 独有 · 实测踩到）═══
     CTranslate2（faster-whisper 的推理后端）在 CUDA 上需要 `cublas64_12.dll`/
     `cudnn64_9.dll`，但它**只自带 cudnn**（`ctranslate2/cudnn64_9.dll`），cublas 不带。
-    而本机没有独立 CUDA Toolkit（`C:\\Program Files\\NVIDIA GPU Computing Toolkit` 不存在），
-    `C:\\Windows\\System32` 也没有这些 DLL → 实测报：
-
-        RuntimeError: Library cublas64_12.dll is not found or cannot be loaded
-
-    这些 DLL **其实就在 torch 的 wheel 里**（`site-packages/torch/lib/`，
-    实测含 cublas64_12 / cublasLt64_12 / cudnn64_9 / cudart64_12 等 37 个）。
-    torch 自己加载时会处理路径，但 CTranslate2 不会 → 必须由调用方显式加进搜索路径。
+    无独立 CUDA Toolkit 时，这些 DLL 在 CUDA 版 torch 的 wheel 里（`site-packages/torch/lib/`）。
+    若本机已通过独立 CUDA Toolkit 把 `cublas64_12.dll` 放进 `PATH`，则即使装着 CPU 版
+    torch 也同样可用，不能误伤。
 
     注意 Python 3.8+ 在 Windows 上**不再使用 PATH 查找已加载模块的依赖**，
     所以要同时做两件事：改 `PATH`（给 CTranslate2 自己的 LoadLibrary 用）
     与 `os.add_dll_directory`（给 Python 的扩展模块加载器用）。
+
+    ═══ 导入顺序与缺件处理 ═══
+    - 调用时机：main() 在**任何** `import faster_whisper` / `import ctranslate2`
+      与权重下载之前调用（`resolve_repo()` 会连带导入，所以它也排在后面）；
+    - 先查 `torch/lib/cublas64_12.dll`，若缺失再查 `PATH` 中的 `cublas64_12.dll`；
+    - 两处都缺失时：显式 cuda 硬失败；auto 提示并返回 False，改用 CPU。
     """
-    if device != "cuda":
-        return
+    if os.name != "nt" or not _cuda_needs_dll_prep(device):
+        return True
     try:
         import importlib.util
+        dll_dir: Path | None = None
+        torch_err: str | None = None
         spec = importlib.util.find_spec("torch")
         if spec is None or not spec.origin:
-            eprint("⚠ 找不到 torch，无法预置 CUDA DLL 路径")
-            return
-        torch_lib = Path(spec.origin).resolve().parent / "lib"
-        if not torch_lib.is_dir():
-            eprint(f"⚠ torch/lib 不存在：{torch_lib}")
-            return
-        os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
+            torch_err = "本机没有 torch"
+        else:
+            torch_lib = Path(spec.origin).resolve().parent / "lib"
+            if not torch_lib.is_dir():
+                torch_err = f"torch/lib 不存在：{torch_lib}"
+            elif (torch_lib / "cublas64_12.dll").is_file():
+                dll_dir = torch_lib
+            else:
+                torch_err = f"{torch_lib} 里没有 cublas64_12.dll（可能是 CPU 版 torch）"
+
+        from_path = False
+        if dll_dir is None:
+            hit = _find_dll_on_path("cublas64_12.dll")
+            if hit is not None:
+                dll_dir = hit.parent.resolve()
+                from_path = True
+            else:
+                raise RuntimeError(f"{torch_err}，且 PATH 中也未找到 cublas64_12.dll")
+
+        global _cuda_dll_directory_handle
         if hasattr(os, "add_dll_directory"):
-            os.add_dll_directory(str(torch_lib))
-        eprint(f"CUDA DLL 路径已预置：{torch_lib}")
+            _cuda_dll_directory_handle = os.add_dll_directory(str(dll_dir))
+        path_entries = os.environ.get("PATH", "").split(os.pathsep)
+        if not from_path or str(dll_dir) not in path_entries:
+            os.environ["PATH"] = str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
+        if not from_path:
+            eprint(f"CUDA DLL 路径已预置：{dll_dir}")
+        else:
+            eprint(f"CUDA DLL 已由 PATH 提供：{dll_dir}")
+        return True
     except Exception as exc:  # noqa: BLE001
-        eprint(f"⚠ 预置 CUDA DLL 路径失败（{type(exc).__name__}: {exc}），继续尝试")
+        reason = f"{type(exc).__name__}: {exc}"
+        if device == "auto":
+            eprint(f"⚠ CUDA DLL 预置失败（{reason}）；auto 改用 CPU。")
+            return False
+        raise SystemExit(
+            f"⛔ device=cuda 的 CUDA DLL 预置失败（{reason}）；"
+            "CTranslate2 将无法加载 CUDA 后端。改用 --device cpu 或修好 torch / CUDA Toolkit 安装。"
+        ) from exc
 
 
 def main() -> int:
@@ -192,9 +263,9 @@ def main() -> int:
     ap.add_argument("--outdir", type=Path, required=True, help="工作目录（输出 *_words.json）")
     ap.add_argument("--model", default="large-v3-turbo",
                     help="faster-whisper 别名或 HF repo id（默认 large-v3-turbo）")
-    ap.add_argument("--model-root", type=Path,
-                    default=Path(__file__).resolve().parent.parent / "模型" / "asr",
-                    help="模型实体存放目录（默认 win-port/模型/asr）")
+    ap.add_argument("--model-root", type=Path, default=None,
+                    help="模型实体存放目录**本身**（不给则自动解析：<models_root>/asr，"
+                         "回退 <skill>/模型/asr；也可用 KBCG_MODELS_ROOT 指定根目录）")
     ap.add_argument("--language", default="zh", help="默认 zh（对齐 SKILL.md:115）")
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     ap.add_argument("--beam-size", type=int, default=1,
@@ -222,9 +293,20 @@ def main() -> int:
     if "aligned" in out_name:
         raise SystemExit(f"⛔ 输出名不能含 'aligned'：{out_name}")
 
-    model_path = fetch_model(args.model, args.model_root, args.offline)
-    device, compute_type = pick_device(args.device)
-    prepare_cuda_dll_path(device)      # 必须在 import ctranslate2 之前（见函数文档）
+    # KBCG-FIX-02 r2 · 导入顺序契约：
+    #   1) prepare_cuda_dll_path() 必须先于任何 faster_whisper / ctranslate2 导入
+    #      （resolve_repo 的 `from faster_whisper.utils import _MODELS` 会连带触发，
+    #       所以 fetch_model 之前必须完成 DLL 预置）与权重下载；
+    #   2) 顺序错误时单测（CudaDllOrderTests）会红。
+    cuda_dll_ready = prepare_cuda_dll_path(args.device)
+
+    # KBCG-FIX-01 r2：读取候选（新 models_root 为空时只读检查旧 <skill>/模型/asr）
+    # 与可写下载目录分开 —— 离线机器直接命中旧权重，绝不静默写脏只读回退目录。
+    model_root, read_candidates, model_root_source = model_paths.asr_model_dirs(args.model_root)
+    eprint(f"模型目录: {model_root_source}")
+    model_path = fetch_model(args.model, model_root, args.offline,
+                             read_candidates=read_candidates)
+    device, compute_type = pick_device(args.device, cuda_dll_ready)
 
     from faster_whisper import WhisperModel
     t0 = time.perf_counter()

@@ -30,6 +30,21 @@ DEPLOY_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = DEPLOY_DIR.parent
 CONTRACT_PATH = DEPLOY_DIR / "环境契约.json"
 
+# FIX-01 r2：预取权重的小工具。路径全部经 sys.argv 传入 —— r1 把目录拼进单引号
+# Python 字符串（f"Path(r'{model_root}')"），路径含撇号 `'` 时子进程直接
+# SyntaxError。工具本体放在 部署/ 下（bootstrap.py 的兄弟文件）。
+_HERE_BOOTSTRAP_FETCHER = DEPLOY_DIR / "prefetch_weights.py"
+
+_SCRIPTS_WIN = SKILL_ROOT / "脚本_win"
+if str(_SCRIPTS_WIN) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_WIN))
+import model_paths  # noqa: E402  权重落地目录解析（KBCG-FIX-01）
+
+# FIX-03 r2：huggingface_hub 1.31.0 在导入时即固化符号链接常量。bootstrap 的
+# 子进程会 import Hub（下载权重），必须在**本进程导入链的最早处**（任何
+# transformers / huggingface_hub 导入之前）注入。子进程经 child_env 继承本值。
+model_paths.ensure_windows_no_symlinks()
+
 REQ_PIPELINE = DEPLOY_DIR / "requirements-pipeline.txt"
 REQ_CAPCUT = DEPLOY_DIR / "requirements-capcutmate.txt"
 
@@ -47,7 +62,7 @@ PIPELINE_MODULES = (
 
 CAPCUT_COMMIT = "96f36486a9341ae1ad9c81d8f087d2b4caa2eac6"
 CAPCUT_REPO = "https://github.com/Hommy-master/capcut-mate.git"
-ASR_REPO_ID = "large-v3-turbo"
+ASR_REPO_ID = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 ALIGNER_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 
 
@@ -126,9 +141,7 @@ def run_capture(cmd: list[str], *, env: dict[str, str] | None = None,
                 cwd: Path | None = None) -> tuple[int, str]:
     """执行并捕获输出。
 
-    **不受 --dry-run 影响**：本函数专用于"只读探测"（查版本、探模块、git rev-parse/
-    status、校验快照）。要探测就得真跑，否则 dry-run 会把"环境齐全"误报成"缺 8 个模块"。
-    会改动系统状态的命令一律走 run()。
+    只读探测在 --dry-run 下照常执行。预拉权重等有副作用的调用须先判断 DRY_RUN。
     """
     try:
         proc = subprocess.run(
@@ -136,8 +149,8 @@ def run_capture(cmd: list[str], *, env: dict[str, str] | None = None,
             cwd=str(cwd) if cwd else None,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-    except FileNotFoundError:
-        return 127, ""
+    except OSError as exc:
+        return (127 if isinstance(exc, FileNotFoundError) else 126), str(exc)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
@@ -378,7 +391,16 @@ def step_tools(skip: bool) -> None:
                  f"或把 ffmpeg 的 bin 目录加进 PATH")
 
 
-def step_models(skip: bool, python: Path | None) -> None:
+def _resolves_asr_subdir(source: str) -> bool:
+    """models_root 来源说明里是否含 `/asr`（即 model_root 是根目录下的子目录）。
+
+    给子进程设 KBCG_MODELS_ROOT 时要用**根目录**（env 语义是根目录，其下按 asr/ 分），
+    而不是已拼好的 `<根>/asr`（那会让子进程解析成 `<根>/asr/asr` 套娃）。
+    """
+    return "/asr" in source.replace("\\", "/")
+
+
+def step_models(skip: bool, python: Path | None, models_root_arg: str | None) -> None:
     head(f"模型（ASR {ASR_REPO_ID} + 对齐器 0.6B）")
     if skip:
         info("按 --skip models 跳过")
@@ -387,51 +409,65 @@ def step_models(skip: bool, python: Path | None) -> None:
         fail("没有可用的管线解释器，模型无法下载")
         return
 
-    model_root = SKILL_ROOT / "模型" / "asr"
-    dest = model_root / "mobiuslabsgmbh__faster-whisper-large-v3-turbo"
-    scripts_win = str(SKILL_ROOT / "脚本_win")
+    # 权重落地目录：与 转写_faster_whisper.py 共用同一套解析（KBCG-FIX-01），
+    # 否则安装脚本下到旧位置、运行时又读 models_root，两边各下一份 1.5 GB。
+    # r2：asr_model_dirs() 把「可写下载目录」与「读取候选」分开——解析到
+    # models_root 时新目录为空则只读检查旧 <skill>/模型/asr 是否已有完整权重
+    # （离线机器不再被迫重下）；bootstrap 的预下载落点与运行时一致。
+    model_root, read_candidates, model_root_source = model_paths.asr_model_dirs()
+    info(f"ASR 权重目录：{model_root_source}")
+    if models_root_arg:
+        # FIX-01 r2：--models-root 只影响本次预拉；独立运行的转写按 config.local.json
+        # / KBCG_MODELS_ROOT 解析，两者不一致时会下两份 —— 这里必须显式说清持久化口径。
+        info(f"--models-root {models_root_arg} 仅本次预拉生效。运行时须同步落位（二选一）：")
+        info("    1) 写入工作台 config.local.json 的 models_root 字段（推荐，跨模块稳定）")
+        info("    2) 设持久环境变量：setx KBCG_MODELS_ROOT \"<同一根目录>\"（新开窗口才生效）")
+    if model_paths.ensure_windows_no_symlinks():
+        info("Windows 默认禁用 HF 符号链接（HF_HUB_DISABLE_SYMLINKS=1）")
     extra = {"HF_ENDPOINT": HF_MIRROR} if os.environ.get("_XGZ_HF_MIRROR") else {}
-    if (dest / "model.bin").is_file() and (dest / "model.bin").stat().st_size > 0:
-        ok(f"ASR 模型已就位：{dest}")
+    extra[model_paths.ENV_MODELS_ROOT] = str(model_root.parent if _resolves_asr_subdir(model_root_source) else model_root)
+    hit = model_paths.first_complete_model_dir(ASR_REPO_ID, read_candidates)
+    if hit is not None:
+        ok(f"ASR 模型已就位：{hit}")
+    elif DRY_RUN:
+        info(f"演练：将下载 ASR 模型 {ASR_REPO_ID} 到 {model_root}")
+    elif not confirm("下载 ASR 模型约 1546 MB，继续？"):
+        warn("用户取消，ASR 模型未下载")
     else:
-        if not confirm("下载 ASR 模型约 1546 MB，继续？"):
-            warn("用户取消，ASR 模型未下载")
+        info("下载 ASR 模型（实体复制，不走 symlink）…")
+        rc, out = run_capture(
+            [str(python), str(_HERE_BOOTSTRAP_FETCHER), "--repo", ASR_REPO_ID,
+             "--download-dir", str(model_root),
+             *[f"--read-candidate={c}" for c in read_candidates]],
+            env=child_env(extra),
+        )
+        if rc == 0:
+            ok("ASR 权重预拉完成")
         else:
-            info("下载 ASR 模型（实体复制，不走 symlink）…")
-            code = (
-                "import sys\n"
-                f"sys.path.insert(0, r'{scripts_win}')\n"
-                "import 转写_faster_whisper as m\n"
-                "from pathlib import Path\n"
-                f"print(m.fetch_model({ASR_REPO_ID!r}, Path(r'{model_root}'), False))\n"
-            )
-            rc = run([str(python), "-c", code], env=child_env(extra))
-            if DRY_RUN:
-                pass
-            elif rc == 0:
-                ok(f"ASR 模型就位：{dest}")
-            else:
-                fail("ASR 模型下载失败（网络问题？试试 --hf-mirror）")
+            fail(f"ASR 模型下载失败（退出码 {rc}）：{out.strip()}")
 
-    # 对齐器：落 HF 缓存，首次跑对齐时也会自动拉；这里预先拉一次省得临时等
+    # 对齐器：落 HF 缓存，首次跑对齐时也会自动拉；这里预先拉一次省得临时等。
+    # FIX-03 r2：显式设置了 KBCG_ALIGNER_MODEL_DIR 时，预拉必须同步走 local_dir
+    # 实体复制（与 aligner_win.py 共用逻辑），否则安装时落 HF 缓存、运行时读实体
+    # 目录，又是两份 1.8 GB。实体目录下载后不完整 → 明确 fail（不静默回落 repo ID）。
+    mirror = model_paths.resolve_aligner_model_dir()
+    cmd = [str(python), str(_HERE_BOOTSTRAP_FETCHER), "--kind", "aligner", "--repo", ALIGNER_MODEL_ID]
+    if mirror:
+        cmd.extend(["--download-dir", str(mirror)])
+    if DRY_RUN:
+        info(f"演练：将预拉对齐器，命令为 {subprocess.list2cmdline(cmd)}")
+        return
     if not confirm(f"预拉对齐器模型 {ALIGNER_MODEL_ID}（约 1830 MB）？跳过也行，首次跑对齐会自动拉"):
         info("跳过对齐器预拉")
         return
-    code = (
-        "import sys\n"
-        f"sys.path.insert(0, r'{scripts_win}')\n"
-        "from huggingface_hub import snapshot_download\n"
-        f"snapshot_download({ALIGNER_MODEL_ID!r})\n"
-        "import aligner_win\n"
-        f"snap = aligner_win.local_snapshot({ALIGNER_MODEL_ID!r})\n"
-        "print('SNAPSHOT=' + str(snap))\n"
-    )
-    if DRY_RUN:
-        print(f"      $ <pipeline python> -c <预拉 {ALIGNER_MODEL_ID} 并校验快照>")
-        return
-    rc, out = run_capture([str(python), "-c", code], env=child_env(extra))
-    if rc == 0 and "SNAPSHOT=" in out and "None" not in out.split("SNAPSHOT=")[-1].splitlines()[0]:
-        ok(f"对齐器模型就位：{out.split('SNAPSHOT=')[-1].splitlines()[0].strip()}")
+    rc, out = run_capture(cmd, env=child_env(extra))
+    snap = next((line.removeprefix("SNAPSHOT=").strip() for line in out.splitlines()
+                 if line.startswith("SNAPSHOT=")), "")
+    if rc == 0 and snap and snap != "None":
+        ok(f"对齐器模型就位：{snap}")
+    elif mirror:
+        fail(f"对齐器预拉失败（KBCG_ALIGNER_MODEL_DIR={mirror}，退出码 {rc}）："
+             f"\n{out.strip() or '子进程未返回快照路径'}")
     else:
         warn("对齐器预拉未确认成功（不阻塞；首次跑对齐会自动拉）")
         warn("  若之后报 'model.bin is incomplete'：删掉 HF 缓存里 0 字节的 snapshots 目录重拉，"
@@ -587,6 +623,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--python", default=None, help="指定用于建环境的 Python 3.11+")
     p.add_argument("--cpu", action="store_true", help="装 CPU 版 torch（无显卡机器）")
     p.add_argument("--hf-mirror", action="store_true", help="用 hf-mirror.com 下载模型")
+    p.add_argument("--models-root", default=None,
+                   help="权重落地根目录（默认按工作台 config.local.json 的 models_root 解析；"
+                        "落 <models-root>/asr/）")
     p.add_argument("--skip", default="", help="逗号分隔：env,tools,models,capcut,fonts,doctor")
     return p
 
@@ -601,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["_XGZ_CPU"] = "1"
     if args.hf_mirror:
         os.environ["_XGZ_HF_MIRROR"] = "1"
+    if args.models_root:
+        os.environ[model_paths.ENV_MODELS_ROOT] = args.models_root
     skipped = {s.strip() for s in args.skip.split(",") if s.strip()}
 
     contract = load_contract()
@@ -619,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     step_host()
     python = step_env("env" in skipped, args.python)
     step_tools("tools" in skipped)
-    step_models("models" in skipped, python)
+    step_models("models" in skipped, python, args.models_root)
     cut_home, _cut_python = step_capcut("capcut" in skipped, args.python)
     step_fonts("fonts" in skipped, python, cut_home)
     step_doctor("doctor" in skipped, python)

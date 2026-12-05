@@ -26,17 +26,44 @@ Windows 无法安装。但 Qwen3-ForcedAligner-0.6B 有**官方 PyTorch/Transfor
 p1a2 对多字符单元是硬断言失败（`禁止线性均摊`）——对齐器内部的字级边界必须真实存在。
 Qwen 对 CJK 天然逐字 tokenize；调用方显式加空格后各语种字符都各自产生时间戳。
 本适配器只做结构转换，**不做任何插值/均摊**。
+
+═══ 运行开关（Windows 运维）═══
+- `KBCG_ALIGNER_DEVICE=cpu`：跳过全部 CUDA 探测，直接 CPU（对齐在 CPU 实测约 12s/88s 片段，
+  GPU 提速有限，而 torch cu126 构建在 sm_120 上必然回退）。不设置则维持 KBCG-01 自动探测。
+- `KBCG_ALIGNER_MODEL_DIR=<绝对路径>`：首次下载改为 `snapshot_download(local_dir=…)`
+  实体复制到该目录，不碰 HF 缓存、不建符号链接；不设置则沿用 HF 缓存（老机器零变化）。
+  r2：显式指定该目录时，下载失败或下载后关键文件缺失/0 字节会**明确报错**，
+  不再静默回落 repo ID 缓存（无静默失败红线）。
 """
 from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:      # 被 p1a2 / 测试按文件路径 import 时也能找到同目录模块
+    sys.path.insert(0, str(_HERE))
+import model_paths  # noqa: E402
+
+# FIX-03 r2：huggingface_hub 1.31.0 在**导入时**即固化符号链接常量（transformers
+# 也会连带导入 Hub），事后设置无效。本模块的导入链里 transformers / Hub 都可能被
+# 触发（`from transformers import AutoModelForTokenClassification` 等），所以必须在
+# 模块顶部、任何 transformers / huggingface_hub 导入之前就位。
+model_paths.ensure_windows_no_symlinks()
+
 DEFAULT_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+
+#: 强制对齐走 CPU 的开关（KBCG-FIX-02）：设 `cpu` 即跳过全部 CUDA 探测。
+#: 未设置时保持 KBCG-01 自动探测 + 单行回退。只在调用方未显式指定 device 时生效。
+ENV_DEVICE = "KBCG_ALIGNER_DEVICE"
+#: 首次下载落地目录（KBCG-FIX-03）：设为绝对路径即按 local_dir 实体复制，
+#: 不用 HF 缓存与符号链接。不设则沿用 HF 缓存（老机器零变化）。
+ENV_MODEL_DIR = model_paths.ENV_ALIGNER_MODEL_DIR
 
 # 判断"本地快照可用"必须存在的文件。缺任何一个都算不完整，宁可联网重取。
 # 2026-09-14 实测：本机 HF 缓存里 snapshot 是**实体文件**（Windows 上
@@ -84,6 +111,99 @@ def local_snapshot(model_id: str) -> str | None:
         ):
             return str(snap)
     return None
+
+
+def _snapshot_complete(path: Path) -> bool:
+    """实体目录/快照目录是否含全部必需文件且非 0 字节。"""
+    try:
+        return all(
+            (path / name).is_file() and (path / name).stat().st_size > 0
+            for name in _REQUIRED_SNAPSHOT_FILES
+        )
+    except OSError:
+        return False
+
+
+def fetch_snapshot(model_id: str, local_dir: Path | None = None,
+                   *, offline: bool = False) -> str | None:
+    """首次下载对齐器权重（KBCG-FIX-03 r2）。
+
+    Windows 未开开发者模式时 `snapshot_download` 建符号链接会报 `WinError 1314`，
+    故默认注入 `HF_HUB_DISABLE_SYMLINKS=1`（已显式设置过——**包括空串**——则不
+    覆盖；模块顶部已保证在任何 Hub/Transformers 导入之前生效）。给了 `local_dir`
+    就走实体复制（不碰 HF 缓存），否则仍按原行为落 HF 缓存，老机器零变化。
+    `offline=True` 时严格只读本地（`local_files_only=True`），不联网。
+
+    r2 失败语义（无静默失败红线）：
+    - **显式给了 local_dir**：下载抛异常、或下载后关键文件缺失/0 字节 →
+      `raise RuntimeError`（明确报错），**绝不**静默返回 None 改走 repo ID 缓存
+      ——用户显式指定的落点不可用时，静默换地方会让人以为权重在自己指定的目录。
+    - **未给 local_dir**（走 HF 缓存的老路径）：下载失败仍返回 None、由调用方
+      沿用「直接把 repo id 交给 from_pretrained」的原路径，保持 r1 语义
+      （老机器零变化）。
+    """
+    model_paths.ensure_windows_no_symlinks()
+    if local_dir is not None and _snapshot_complete(local_dir):
+        return str(local_dir)
+    if local_dir is None and offline:
+        hit = local_snapshot(model_id)
+        if hit is not None:
+            return hit
+    try:
+        from huggingface_hub import snapshot_download
+
+        if local_dir is not None:
+            print(f"下载对齐器权重 {model_id} → {local_dir}（实体复制，不走符号链接）")
+            snapshot_download(
+                repo_id=model_id,
+                local_dir=str(local_dir),
+                local_files_only=offline,
+            )
+            if not _snapshot_complete(local_dir):
+                missing = [name for name in _REQUIRED_SNAPSHOT_FILES
+                           if not ((local_dir / name).is_file()
+                                   and (local_dir / name).stat().st_size > 0)]
+                raise RuntimeError(
+                    f"⛔ {ENV_MODEL_DIR} 实体目录下载后不完整（缺 {missing}）："
+                    f"{local_dir}\n"
+                    "   删除该目录后重跑；不要相信「下载完成」的旧目录。"
+                )
+            return str(local_dir)
+        snapshot_download(repo_id=model_id, local_files_only=offline)
+        return local_snapshot(model_id)
+    except Exception as exc:  # noqa: BLE001
+        if local_dir is not None:
+            raise RuntimeError(
+                f"⛔ 对齐器权重下载到实体目录失败（{type(exc).__name__}: {exc}）："
+                f"{local_dir}\n"
+                "   显式指定的 KBCG_ALIGNER_MODEL_DIR 不可用时按契约硬失败，"
+                "不静默改走 HF 缓存。"
+            ) from exc
+        if offline:
+            print(f"⚠ 离线模式未在本地 HF 缓存找到对齐器权重（{type(exc).__name__}: {exc}）",
+                  file=sys.stderr)
+        else:
+            print(f"⚠ 对齐器权重下载未完成（{type(exc).__name__}: {exc}），"
+                  f"回退到直接按 repo id 加载", file=sys.stderr)
+        return None
+
+
+def _env_device(default: str | None) -> str | None:
+    """读 `KBCG_ALIGNER_DEVICE`：`cpu` 即钉死 CPU；其他值不猜，按自动探测处理。
+
+    调用方显式传了 device 就原样返回 —— 代码里写死的意图永远压过环境变量。
+    """
+    if default is not None:
+        return default
+    raw = os.environ.get(ENV_DEVICE)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip()
+    if value.lower() == "cpu":
+        return "cpu"
+    print(f"⚠ {ENV_DEVICE}={value} 不受支持（当前只接受 cpu），按自动探测处理",
+          file=sys.stderr)
+    return default
 
 
 @dataclass
@@ -182,7 +302,9 @@ class Qwen3ForcedAligner:
         dtype=None,
     ) -> None:
         self.model_id = model_id
-        self._device = device
+        # KBCG-FIX-02：env 只在调用方没显式指定 device 时生效，显式参数永远优先。
+        self._device = _env_device(device)
+        self._device_pinned_by_env = device is None and self._device == "cpu"
         self._dtype = dtype
         self._processor = None
         self._model = None
@@ -215,6 +337,9 @@ class Qwen3ForcedAligner:
         from transformers import AutoProcessor
 
         self._device, cuda_fallback, self._cuda_info = _select_device(torch, self._device)
+        if self._device_pinned_by_env:
+            # 单行说明，便于运行日志检索：这不是「回退」，是运维显式钉死的选择。
+            print(f"对齐器设备：CPU（{ENV_DEVICE}=cpu，已跳过 CUDA 探测）")
         if cuda_fallback:
             # CUDA 请求回退后，不能继续沿用 CUDA 的半精度配置。
             self._dtype = torch.float32
@@ -231,8 +356,14 @@ class Qwen3ForcedAligner:
                 )
                 self._dtype = torch.bfloat16 if major >= 8 else torch.float16
 
-        # 离线优先：本地有完整快照就不再向 Hub 发任何请求。
-        source = local_snapshot(self.model_id)
+        # 离线优先：若显式配置了 KBCG_ALIGNER_MODEL_DIR 且实体目录已完整就位，
+        # 优先使用该实体目录（与 bootstrap 预拉落点一致，不被旧 HF 快照抢占）；
+        # 否则再检查旧 HF 缓存快照。
+        mirror = model_paths.resolve_aligner_model_dir()
+        if mirror is not None and _snapshot_complete(mirror):
+            source = str(mirror)
+        else:
+            source = local_snapshot(self.model_id)
         if source is None:
             if os.environ.get("HF_HUB_OFFLINE") == "1":
                 raise RuntimeError(
@@ -240,7 +371,7 @@ class Qwen3ForcedAligner:
                     "请先联网下载一次权重"
                 )
             print(f"⚠ 本地没有 {self.model_id} 的完整快照，将从 HuggingFace 下载")
-            source = self.model_id
+            source = fetch_snapshot(self.model_id, mirror) or self.model_id
         else:
             print(f"对齐器权重（本地快照，不联网）: {source}")
 
@@ -316,6 +447,7 @@ class Qwen3ForcedAligner:
 if __name__ == "__main__":
     # 自检：仅验证模型能加载，不做对齐。
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    model_paths.ensure_windows_no_symlinks()
     al = Qwen3ForcedAligner()
     al._ensure_loaded()
     print(f"model   : {al.model_id}")
