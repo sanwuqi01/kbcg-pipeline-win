@@ -201,14 +201,18 @@ def incomplete_asr_files(directory: Path, model_id: str | None = None) -> list[s
         if not path.is_file() or path.stat().st_size == 0:
             missing.append(name)
 
-    # CTranslate2 只读取 vocabulary.json 或 vocabulary.txt，不认 vocabulary.bak 等其他后缀。
-    vocab_hits = [directory / name for name in _ASR_VOCAB_FILES if (directory / name).is_file()]
-    valid_vocab = [path for path in vocab_hits if path.stat().st_size > 0]
-    if not valid_vocab:
-        if vocab_hits:
-            missing.extend(path.name for path in vocab_hits if path.stat().st_size == 0)
-        else:
-            missing.append("vocabulary.json|vocabulary.txt")
+    # CTranslate2 优先读取 vocabulary.json，不存在才回退 vocabulary.txt（不认 vocabulary.bak）。
+    # 若空的 vocabulary.json 与非空 vocabulary.txt 共存，CTranslate2 会直接对空 JSON 报错。
+    vocab_json = directory / "vocabulary.json"
+    vocab_txt = directory / "vocabulary.txt"
+    if vocab_json.is_file():
+        if vocab_json.stat().st_size == 0:
+            missing.append("vocabulary.json")
+    elif vocab_txt.is_file():
+        if vocab_txt.stat().st_size == 0:
+            missing.append("vocabulary.txt")
+    else:
+        missing.append("vocabulary.json|vocabulary.txt")
 
     preproc = directory / "preprocessor_config.json"
     if requires_preprocessor_config(model_id):

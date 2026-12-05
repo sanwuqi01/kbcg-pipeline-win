@@ -229,7 +229,7 @@ def prepare_cuda_dll_path(device: str) -> bool:
         if dll_dir is None:
             hit = _find_dll_on_path("cublas64_12.dll")
             if hit is not None:
-                dll_dir = hit.parent
+                dll_dir = hit.parent.resolve()
                 from_path = True
             else:
                 raise RuntimeError(f"{torch_err}，且 PATH 中也未找到 cublas64_12.dll")
@@ -237,8 +237,10 @@ def prepare_cuda_dll_path(device: str) -> bool:
         global _cuda_dll_directory_handle
         if hasattr(os, "add_dll_directory"):
             _cuda_dll_directory_handle = os.add_dll_directory(str(dll_dir))
-        if not from_path:
+        path_entries = os.environ.get("PATH", "").split(os.pathsep)
+        if str(dll_dir) not in path_entries:
             os.environ["PATH"] = str(dll_dir) + os.pathsep + os.environ.get("PATH", "")
+        if not from_path:
             eprint(f"CUDA DLL 路径已预置：{dll_dir}")
         else:
             eprint(f"CUDA DLL 已由 PATH 提供：{dll_dir}")

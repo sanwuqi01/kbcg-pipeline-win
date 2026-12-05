@@ -546,6 +546,11 @@ class OfflineLegacyWeightsTests(unittest.TestCase):
         self.assertFalse(paths.is_complete_asr_dir(self.dest))
         (self.dest / "vocabulary.txt").write_bytes(b"x")
         self.assertTrue(paths.is_complete_asr_dir(self.dest))
+        # 空的 vocabulary.json 与非空 vocabulary.txt 共存时必须拒绝（CT2 优先读 JSON）
+        vocab.write_bytes(b"")
+        self.assertEqual(paths.incomplete_asr_files(self.dest), ["vocabulary.json"])
+        self.assertFalse(paths.is_complete_asr_dir(self.dest))
+        vocab.unlink()
 
     def test_small_model_does_not_require_preprocessor_config(self):
         paths = self.module.model_paths

@@ -186,6 +186,20 @@ cuda = SimpleNamespace(is_available=lambda: {cuda})
                          [f"dll:{cuda_bin}", "hub", "ctranslate2",
                           "model:cuda:int8_float16"])
 
+    def test_explicit_cuda_with_relative_path_entry_resolves_for_add_dll_directory(self):
+        self.add_torch(cublas=False, cuda=False)
+        cuda_bin = self.root / "rel_cuda_bin"
+        cuda_bin.mkdir()
+        (cuda_bin / "cublas64_12.dll").write_bytes(b"MZ")
+        rel_entry = Path(os.path.relpath(cuda_bin, Path.cwd()))
+        self.assertFalse(rel_entry.is_absolute())
+        result = self.run_entry("cuda", expected_dll=cuda_bin.resolve(), extra_path=rel_entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output_device(), ("cuda", "int8_float16"))
+        self.assertEqual(self.events(),
+                         [f"dll:{cuda_bin.resolve()}", "hub", "ctranslate2",
+                          "model:cuda:int8_float16"])
+
     def test_explicit_cpu_skips_torch_and_dll_prep(self):
         result = self.run_entry("cpu")
         self.assertEqual(result.returncode, 0, result.stderr)
